@@ -88,7 +88,10 @@ struct AddTransferView: View {
                     } else {
                         VStack(spacing: 16) {
                             ProgressView().controlSize(.large)
-                            Text(L10n.text("Получаем список файлов magnet-ссылки")).font(.headline)
+                            Text(draft?.hasKnownPeers == true
+                                 ? L10n.text("Пиры найдены, ждём список файлов")
+                                 : L10n.text("Ищем пиры"))
+                                .font(.headline)
                             Text(L10n.text("После получения метаданных выберите файлы и приоритеты.\nЗагрузка содержимого начнётся после подтверждения."))
                                 .foregroundStyle(.secondary).multilineTextAlignment(.center)
                             if let error = draft?.error, !error.isEmpty { Text(error).foregroundStyle(.red) }

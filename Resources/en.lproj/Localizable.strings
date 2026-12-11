@@ -231,7 +231,8 @@
 "Показать в Finder" = "Show in Finder";
 "Показать инспектор" = "Show Inspector";
 "Показать инспектор · ⌥⌘I" = "Show Inspector · ⌥⌘I";
-"Получаем список файлов magnet-ссылки" = "Getting the Magnet File List";
+"Ищем пиры" = "Looking for peers";
+"Пиры найдены, ждём список файлов" = "Peers found, waiting for the file list";
 "Получение списка файлов…" = "Fetching file list…";
 "Понятно" = "OK";
 "Порт должен быть от 1024 до 65535" = "The port must be between 1024 and 65535";

@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Download TorrentFlow, a native BitTorrent client for macOS 27 on Apple silicon. Review the file list before you start a magnet download.">
+  <title>TorrentFlow — BitTorrent for Mac</title>
+  <link rel="icon" href="icon.png" type="image/png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body id="top">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="wrap">
+    <a href="#top" class="brand"><span class="icon"><img src="icon.png" width="512" height="512" alt=""></span>TorrentFlow</a>
+    <nav aria-label="Main">
+      <a href="#install">Install</a>
+      <a href="https://github.com/zel0th/TorrentFlow">GitHub <span aria-hidden="true">↗</span></a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero" aria-labelledby="name">
+      <div class="wrap hero-inner">
+        <div class="intro">
+          <p class="label">BitTorrent for Mac</p>
+          <h1 id="name">TorrentFlow</h1>
+          <p class="lead">Download and seed torrents with a native Mac app. Open a magnet link or a <code>.torrent</code> file, then choose which files to keep and where to save them.</p>
+          <div class="actions">
+            <a class="button" href="https://github.com/zel0th/TorrentFlow/releases/download/v0.2.3/TorrentFlow-0.2.3-macOS-arm64.zip">
+              <svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>
+              </svg>
+              Download for Mac
+            </a>
+            <a href="https://github.com/zel0th/TorrentFlow/releases/tag/v0.2.3">Release v0.2.3 <span aria-hidden="true">↗</span></a>
+          </div>
+          <p class="meta">macOS 27 or later <span>·</span> Apple silicon <span>·</span> ZIP</p>
+        </div>
+        <div class="art" aria-hidden="true">
+          <div class="orbit"></div>
+          <div class="orbit inner"></div>
+          <span class="icon"><img src="icon.png" width="512" height="512" alt=""></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap row" aria-labelledby="magnets">
+      <div>
+        <p class="label">New in 0.2.3</p>
+        <h2 id="magnets">Follow a magnet link<br> from search to selection.</h2>
+        <p>Press <kbd>⌘L</kbd> and paste a magnet link. The Add Download window shows what’s happening while TorrentFlow retrieves the file list. Only metadata is fetched before you confirm.</p>
+      </div>
+      <ol class="stages">
+        <li>
+          <h3>Looking for peers</h3>
+          <p>TorrentFlow searches for peers that can share the torrent’s metadata.</p>
+        </li>
+        <li>
+          <h3>Peers found, waiting for the file list</h3>
+          <p>It has found peers and is waiting for the file names and sizes. This can take time if peers are slow or unreachable.</p>
+        </li>
+        <li>
+          <h3>Choose your files</h3>
+          <p>The list appears in the same window. Rename files and set priorities, then choose <strong>Start Download</strong> or turn off immediate start and choose <strong>Add Paused</strong>. You can cancel before confirming.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section class="wrap row" id="install" aria-labelledby="install-title">
+      <div>
+        <p class="label">Requirements</p>
+        <h2 id="install-title">Install TorrentFlow</h2>
+        <p>You’ll need a Mac with Apple silicon running macOS 27 or later. The app includes libtorrent, so you don’t need Homebrew, Python or a separate torrent service.</p>
+      </div>
+      <div>
+        <ol class="steps">
+          <li>Get the <a href="https://github.com/zel0th/TorrentFlow/releases/tag/v0.2.3">macOS arm64 ZIP from the release</a>.</li>
+          <li>Double-click the ZIP in Finder and drag <strong>TorrentFlow.app</strong> to <strong>Applications</strong>.</li>
+          <li>Open TorrentFlow. Press <kbd>⌘O</kbd> for a torrent file or <kbd>⌘L</kbd> for a magnet link.</li>
+        </ol>
+        <p class="note"><strong>First launch.</strong> The app is signed ad hoc and hasn’t been notarized by Apple. If macOS blocks it, verify the source before choosing <strong>Open Anyway</strong> in System Settings → Privacy &amp; Security.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <span>TorrentFlow for macOS</span>
+    <nav aria-label="Project">
+      <a href="https://github.com/zel0th/TorrentFlow/tree/v0.2.3">Source code</a>
+      <a href="https://github.com/zel0th/TorrentFlow/releases">All releases</a>
+    </nav>
+  </footer>
+</body>
+</html>

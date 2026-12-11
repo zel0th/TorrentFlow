@@ -44,11 +44,12 @@ import CryptoKit
             TorrentFile(index: 2, path: "Preview/Complete.pdf", size: 8_000_000, done: 8_000_000, priority: 1, padding: false, symlink: false),
             TorrentFile(index: 3, path: "Preview/Skipped.zip", size: 8_000_000, done: 0, priority: 0, padding: false, symlink: false)
         ]
-        func fixture(draft: Bool) -> Transfer {
-            Transfer(id: draft ? "render-draft" : "render-transfer", draft: draft, name: "TorrentFlow UI Preview", phase: draft ? "ready" : "paused", hasMetadata: true,
+        func fixture(draft: Bool, hasMetadata: Bool = true, hasKnownPeers: Bool = false) -> Transfer {
+            Transfer(id: draft ? "render-draft" : "render-transfer", draft: draft, name: "TorrentFlow UI Preview", phase: draft ? (hasMetadata ? "ready" : "metadata") : "paused",
+                     hasMetadata: hasMetadata, hasKnownPeers: hasKnownPeers,
                      size: 32_000_000, wanted: 24_000_000, done: 11_000_000, downloadRate: 0, uploadRate: 0,
                      downloaded: 11_000_000, uploaded: 0, peers: 0, seeds: 0, ratio: 0,
-                     destination: preferences.downloadPath, error: "", hash: String(repeating: "0", count: 40), files: files, trackers: [])
+                     destination: preferences.downloadPath, error: "", hash: String(repeating: "0", count: 40), files: hasMetadata ? files : [], trackers: [])
         }
         let task = fixture(draft: false)
         store.transfers = [task]; store.selectedID = task.id; store.inspectorTab = 1
@@ -87,10 +88,18 @@ import CryptoKit
             throw Failure("Mounted settings view did not change after switching RU to EN")
         }
         live.close()
-        store.transfers = [fixture(draft: true)]; store.selectedID = nil; store.draftID = "render-draft"
+        store.selectedID = nil; store.draftID = "render-draft"
         for language in ["ru", "en"] {
             store.preferences.language = language
+            store.transfers = [fixture(draft: true, hasMetadata: false)]
             let surface = Surface(view: AddTransferView(store: store).environment(\.locale, L10n.locale), size: NSSize(width: 900, height: 680), dark: false)
+            // Drive the same mounted draft through discovery, handshaking and selection.
+            try await surface.settle()
+            results.append(try surface.save(name: "searching-\(language)", directory: output, requireNoScroll: true))
+            store.transfers = [fixture(draft: true, hasMetadata: false, hasKnownPeers: true)]
+            try await surface.settle()
+            results.append(try surface.save(name: "waiting-\(language)", directory: output, requireNoScroll: true))
+            store.transfers = [fixture(draft: true)]
             try await surface.settle()
             results.append(try surface.save(name: "add-\(language)", directory: output, requireNoScroll: false))
             surface.close()

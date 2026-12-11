@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #include "TorrentBridge.h"
 #include <libtorrent/session.hpp>
+#include <libtorrent/io_context.hpp>
 #include <libtorrent/torrent_handle.hpp>
 #include <libtorrent/create_torrent.hpp>
 #include <libtorrent/torrent_info.hpp>
@@ -12,6 +13,7 @@
 #include <unistd.h>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <thread>
 #include <chrono>
 #include <atomic>
@@ -39,6 +41,23 @@ static NSDictionary *snapshot(TFEngine e,NSString *id) {
         if([item[@"id"] isEqual:id])return item;
     return nil;
 }
+#ifdef TF_021_API_TEST
+static void checkWaiting(TFEngine engine,NSString *id,bool expectPeers) {
+    auto deadline=std::chrono::steady_clock::now()+5s;
+    bool matched=false;
+    do {
+        auto draft=snapshot(engine,id);
+        if(![draft[@"draft"] boolValue] || ![draft[@"phase"] isEqual:@"metadata"] ||
+           [draft[@"hasMetadata"] boolValue] || [draft[@"files"] count] ||
+           [draft[@"downloaded"] longLongValue] || [draft[@"uploaded"] longLongValue])
+            throw std::runtime_error("pending draft changed or transferred payload");
+        matched=[draft[@"hasKnownPeers"] isEqual:@(expectPeers)];
+        if(matched || !expectPeers)break;
+        std::this_thread::sleep_for(20ms);
+    } while(std::chrono::steady_clock::now()<deadline);
+    check(matched,expectPeers?"tracker peer known while file list is pending":"new draft searches for peers");
+}
+#endif
 static NSDictionary *wait(TFEngine e,NSString *id,bool complete,int seconds=20) {
     auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(seconds);
     while(std::chrono::steady_clock::now()<deadline) {
@@ -150,6 +169,11 @@ int main(int argc,char **argv){@autoreleasepool {try {
     for(unsigned char b:params.ti->info_hashes().v1){baseMagnet+=hex[b>>4];baseMagnet+=hex[b&15];}
     Tracker blackhole(seeder.listen_port(),10000,true);
     std::string latencyMagnet=baseMagnet+"&tr="+encoded(blackhole.url())+"&tr="+encoded(tracker.url());
+    // Synchronize with the session thread after asynchronous network setup.
+    // Measure tracker fallback independently of initial interface discovery.
+    auto setupStart=std::chrono::steady_clock::now();
+    success(tf_save(engine));
+    std::cout<<"LATENCY session_ready_ms="<<std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-setupStart).count()<<std::endl;
     auto latencyStart=std::chrono::steady_clock::now();
     NSString *id=success(tf_stage(engine,latencyMagnet.c_str()))[@"id"];
     NSDictionary *fastMetadata=nil;
@@ -176,11 +200,38 @@ int main(int argc,char **argv){@autoreleasepool {try {
     check(!path::exists(path::path(control)/names[1]),"torrent control excludes unwanted file");
     success(tf_command(engine,id.UTF8String,"remove"));
 #ifdef TF_021_API_TEST
+    // Keep the seeder's listening socket open but hold its network thread until
+    // the client has observed the tracker reply. No handshake can race past the
+    // waiting state, even on a fast loopback connection. Bound the wait on failure.
+    std::promise<void> held,release;
+    auto started=held.get_future();
+    lt::post(seeder.get_context(),[ready=std::move(held),gate=release.get_future()]() mutable {
+        ready.set_value();
+        gate.wait_for(20s);
+    });
+    check(started.wait_for(5s)==std::future_status::ready,"local seeder holds metadata responses");
+    auto premature=path::path(root)/"unconfirmed";
+    auto pendingMagnet=baseMagnet+"&tr="+encoded(tracker.url());
+    for(bool known:{false,true}) {
+        id=success(tf_stage(engine,(known?pendingMagnet:baseMagnet).c_str()))[@"id"];
+        checkWaiting(engine,id,known);
+        auto rejected=decode(tf_commit(engine,id.UTF8String,premature.c_str(),priorities.data(),int(priorities.size()),1));
+        check(![rejected[@"ok"] boolValue]&&!path::exists(premature),"commit rejected before file list");
+        check(![decode(tf_command(engine,id.UTF8String,"resume"))[@"ok"] boolValue],"resume cannot bypass confirmation");
+        success(tf_save(engine));
+        check(!path::exists(path::path(state)/(std::string(id.UTF8String)+".resume")),"pending draft has no resume record");
+        success(tf_command(engine,id.UTF8String,"cancel"));
+        check(snapshot(engine,id)==nil,known?"cancel while waiting for files":"cancel while searching for peers");
+    }
+    bool cancelledFiles=false;
+    for(auto const& f:path::recursive_directory_iterator(drafts))cancelledFiles|=f.is_regular_file();
+    check(!cancelledFiles,"cancelled drafts created no payload files");
     // Start with no usable discovery source, then attach a tracker while the
     // metadata sheet is still open. Validate a whole batch before mutating it.
     id=success(tf_stage(engine,baseMagnet.c_str()))[@"id"];
     std::this_thread::sleep_for(200ms);
     check(![snapshot(engine,id)[@"hasMetadata"] boolValue],"magnet without tracker waits for a discovery source");
+    checkWaiting(engine,id,false);
     std::string mixed="[\""+tracker.url()+"\",\"file:///tmp/unsafe\"]";
     check(![decode(tf_add_trackers(engine,id.UTF8String,mixed.c_str()))[@"ok"] boolValue],"invalid tracker rejects whole batch");
     check([snapshot(engine,id)[@"trackers"] count]==0,"rejected tracker batch does not partially mutate task");
@@ -190,7 +241,12 @@ int main(int argc,char **argv){@autoreleasepool {try {
     std::string add="[\""+tracker.url()+"\",\""+tracker.url()+"\"]";
     auto added=success(tf_add_trackers(engine,id.UTF8String,add.c_str()));
     check([added[@"added"] intValue]==1&&[added[@"duplicates"] intValue]==1,"tracker addition deduplicates URLs");
+    checkWaiting(engine,id,true);
+    release.set_value();
     auto addedMetadata=wait(engine,id,false,5);
+    check([addedMetadata[@"phase"] isEqual:@"ready"]&&[addedMetadata[@"hasKnownPeers"] isEqual:@NO]&&
+          [addedMetadata[@"draft"] boolValue]&&[addedMetadata[@"files"] count]==2,"same draft switches from discovery to file selection");
+    check([success(tf_snapshot(engine))[@"items"] count]==1,"late network events do not restore cancelled drafts");
     auto addMs=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-addedStart).count();
     std::cout<<"LATENCY added_tracker_metadata_ms="<<addMs<<std::endl;
     check(addMs<5000,"new tracker begins metadata discovery promptly");
@@ -209,9 +265,15 @@ int main(int argc,char **argv){@autoreleasepool {try {
     check(![decode(tf_set_file_priority(engine,id.UTF8String,selected,0))[@"ok"] boolValue],"inline priority preserves at least one selected file");
     success(tf_save(engine));
     check(path::is_regular_file(path::path(state)/"dht.session"),"DHT routing state saved for warm startup");
+    // Quit with a second, unconfirmed magnet still waiting for peers.
+    auto pendingAtQuit=baseMagnet;
+    pendingAtQuit.back()=pendingAtQuit.back()=='0'?'1':'0';
+    NSString *waitingID=success(tf_stage(engine,pendingAtQuit.c_str()))[@"id"];
+    checkWaiting(engine,waitingID,false);
     tf_destroy(engine);engine=tf_create(state.c_str(),drafts.c_str());check(engine,"engine restarts with routing cache");
     success(tf_configure(engine,"{\"dht\":false,\"lsd\":false,\"portMapping\":false,\"port\":54988,\"connections\":80}"));
     auto restored=snapshot(engine,id);check(restored!=nil,"tracker-added task restored");
+    check([success(tf_snapshot(engine))[@"items"] count]==1,"only the confirmed task survives restart");
     bool foundTracker=false;for(NSString *url in restored[@"trackers"])foundTracker|=[url isEqual:[NSString stringWithUTF8String:tracker.url().c_str()]];
     check(foundTracker,"added tracker persists after restart");
     check([restored[@"files"][selected][@"priority"] intValue]==7&&[restored[@"files"][excluded][@"priority"] intValue]==0,"inline priority changes persist after restart");

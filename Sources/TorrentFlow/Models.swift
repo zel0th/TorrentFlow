@@ -26,6 +26,7 @@ struct Transfer: Decodable, Identifiable, Sendable, Equatable {
     let name: String
     let phase: String
     let hasMetadata: Bool
+    let hasKnownPeers: Bool
     let size: Int64
     let wanted: Int64
     let done: Int64

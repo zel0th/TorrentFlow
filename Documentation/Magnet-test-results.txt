@@ -1,14 +1,28 @@
 PASS fresh regression directory
 PASS local seeder listens
 PASS downloader starts
-LATENCY fallback_metadata_ms=7
+LATENCY session_ready_ms=5306
+LATENCY fallback_metadata_ms=4029
 PASS healthy fallback supplies metadata without waiting for blackhole tracker
 PASS parallel tracker discovery still downloads zero payload
 PASS first tracker really accepted a stalled request
 PASS selected file index resolved from metadata
 PASS torrent control downloads through tracker
 PASS torrent control excludes unwanted file
+PASS local seeder holds metadata responses
+PASS new draft searches for peers
+PASS commit rejected before file list
+PASS resume cannot bypass confirmation
+PASS pending draft has no resume record
+PASS cancel while searching for peers
+PASS tracker peer known while file list is pending
+PASS commit rejected before file list
+PASS resume cannot bypass confirmation
+PASS pending draft has no resume record
+PASS cancel while waiting for files
+PASS cancelled drafts created no payload files
 PASS magnet without tracker waits for a discovery source
+PASS new draft searches for peers
 PASS invalid tracker rejects whole batch
 PASS rejected tracker batch does not partially mutate task
 PASS malformed tracker request rejected
@@ -19,7 +33,10 @@ PASS malformed tracker request rejected
 PASS malformed tracker request rejected
 PASS malformed tracker request rejected
 PASS tracker addition deduplicates URLs
-LATENCY added_tracker_metadata_ms=43
+PASS tracker peer known while file list is pending
+PASS same draft switches from discovery to file selection
+PASS late network events do not restore cancelled drafts
+LATENCY added_tracker_metadata_ms=3742
 PASS new tracker begins metadata discovery promptly
 PASS new tracker does not open payload gate
 PASS rapid inline changes preserve both file priorities
@@ -27,8 +44,10 @@ PASS inline priority rejects invalid index
 PASS inline priority rejects unsupported priority
 PASS inline priority preserves at least one selected file
 PASS DHT routing state saved for warm startup
+PASS new draft searches for peers
 PASS engine restarts with routing cache
 PASS tracker-added task restored
+PASS only the confirmed task survives restart
 PASS added tracker persists after restart
 PASS inline priority changes persist after restart
 PASS DHT cache is loaded at subsequent startup
@@ -61,5 +80,4 @@ PASS magnet reuses existing valid files without redownloading
 PASS existing destination payload remains byte-identical
 PASS unrelated destination file preserved
 PASS existing destination still excludes unselected file
-ALL 61 TRACKER-DISCOVERY CHECKS PASSED; libtorrent 2.1.2.0
-
+ALL 79 TRACKER-DISCOVERY CHECKS PASSED; libtorrent 2.1.2.0

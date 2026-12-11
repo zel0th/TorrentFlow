@@ -14,6 +14,8 @@ trap 'rm -rf "$STAGE"' EXIT
 APP="$STAGE/TorrentFlow.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Licenses"
 cp -X "$BIN/TorrentFlow" "$APP/Contents/MacOS/TorrentFlow"
+# Remove debug map entries containing local build paths before signing.
+strip -S "$APP/Contents/MacOS/TorrentFlow"
 cp -X "$ROOT/Info.plist" "$APP/Contents/Info.plist"
 cp -X "$ROOT/Design/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp -X /etc/ssl/cert.pem "$APP/Contents/Resources/cacert.pem"
@@ -31,5 +33,5 @@ VERSION="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/C
 ARCHIVE="$ROOT/build/releases/TorrentFlow-$VERSION-macOS-arm64.zip"
 ditto -c -k --norsrc --noextattr --keepParent "$APP" "$ARCHIVE"
 ditto --norsrc --noextattr "$APP" "$ROOT/build/TorrentFlow.app"
-shasum -a 256 "$ARCHIVE" > "$ROOT/build/releases/SHA256SUMS.txt"
+(cd "$ROOT/build/releases" && shasum -a 256 "$(basename "$ARCHIVE")" > SHA256SUMS.txt)
 printf 'Built: %s\nArchive: %s\n' "$ROOT/build/TorrentFlow.app" "$ARCHIVE"

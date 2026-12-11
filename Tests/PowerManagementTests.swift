@@ -23,7 +23,7 @@ private final class MockAssertionBackend: IdleSleepAssertionBackend {
     }
     static func transfer(phase: String = "downloading", draft: Bool = false, metadata: Bool = true,
                          done: Int64 = 0, error: String = "", id: String = "a") -> Transfer {
-        Transfer(id: id, draft: draft, name: "Synthetic", phase: phase, hasMetadata: metadata,
+        Transfer(id: id, draft: draft, name: "Synthetic", phase: phase, hasMetadata: metadata, hasKnownPeers: false,
                  size: 100, wanted: 100, done: done, downloadRate: 0, uploadRate: 0,
                  downloaded: done, uploaded: 0, peers: 0, seeds: 0, ratio: 0,
                  destination: "/tmp/synthetic", error: error, hash: "", files: [], trackers: [])

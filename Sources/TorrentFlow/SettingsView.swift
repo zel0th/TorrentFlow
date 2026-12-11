@@ -47,7 +47,7 @@ struct SettingsView: View {
             Toggle(L10n.text("Подтверждать удаление загрузки из списка"), isOn: $store.preferences.confirmRemove)
             Text(L10n.text("Liquid Glass следует системным настройкам прозрачности и контрастности.")).font(.callout).foregroundStyle(.secondary)
             Spacer()
-            HStack { Text("TorrentFlow \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.2")"); Spacer(); Text("libtorrent \(TorrentEngine.version)") }.font(.caption).foregroundStyle(.secondary)
+            HStack { Text("TorrentFlow \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.3")"); Spacer(); Text("libtorrent \(TorrentEngine.version)") }.font(.caption).foregroundStyle(.secondary)
         }.padding(18)
     }
     private var downloads: some View {
