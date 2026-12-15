@@ -25,6 +25,7 @@ import UniformTypeIdentifiers
     @Published var editorError: String?
     @Published var busy = false
     @Published var removeID: String?
+    @Published private(set) var chooseRemovalMode = false
     @Published var removeFiles = false
     @Published var preferences: Preferences {
         didSet {
@@ -33,6 +34,7 @@ import UniformTypeIdentifiers
             if let bytes = try? JSONEncoder().encode(preferences) { UserDefaults.standard.set(bytes, forKey: "preferences.v1") }
             var previous = oldValue
             previous.language = preferences.language
+            previous.socks5Proxy = preferences.socks5Proxy // Startup-only; edits do not reconfigure the current session.
             guard previous != preferences else { return }
             configTask?.cancel()
             configTask = Task { [weak self] in
@@ -55,16 +57,27 @@ import UniformTypeIdentifiers
     private var stopping = false
     private let sleepPrevention = SleepPreventionController()
     private init() {
-        let restoredPreferences = UserDefaults.standard.data(forKey: "preferences.v1").flatMap { try? JSONDecoder().decode(Preferences.self, from: $0) } ?? Preferences()
+        var restoredPreferences = Preferences()
+        if let saved = UserDefaults.standard.data(forKey: "preferences.v1") {
+            if let decoded = try? JSONDecoder().decode(Preferences.self, from: saved) {
+                restoredPreferences = decoded
+            } else {
+                // A damaged record could contain an enabled proxy. Do not start a direct session.
+                restoredPreferences.socks5Proxy.enabled = true
+            }
+        }
         preferences = restoredPreferences
         L10n.configure(restoredPreferences.language)
         let root: URL
         if let custom = ProcessInfo.processInfo.environment["TORRENTFLOW_STATE_ROOT"] { root = URL(fileURLWithPath: custom) }
         else { root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.appendingPathComponent("TorrentFlow", isDirectory: true) }
-        engine = TorrentEngine(root: root)
+        engine = TorrentEngine(root: root, proxy: restoredPreferences.socks5Proxy)
         pollTask = Task { [weak self] in
             guard let self else { return }
-            do { try await engine.configure(preferences) } catch { self.error = error.localizedDescription }
+            do { try await engine.configure(preferences) } catch {
+                self.error = error.localizedDescription
+                if engine.startupProxy.enabled && !engine.startupProxy.isUsable { return }
+            }
             var lastSave = Date()
             while !Task.isCancelled {
                 await refresh()
@@ -211,16 +224,20 @@ import UniformTypeIdentifiers
     }
     func remove(_ id: String) {
         guard !busy else { return }
-        removeFiles = false
+        chooseRemovalMode = false; removeFiles = false
         if preferences.confirmRemove { removeID = id } else { command(id, "remove") }
     }
     func requestRemoveWithFiles(_ id: String) {
         guard !busy else { return }
-        removeFiles = true; removeID = id
+        chooseRemovalMode = false; removeFiles = true; removeID = id
     }
-    func confirmRemoval() {
+    func requestRemovalChoice(_ id: String) {
+        guard !busy, removeID == nil, visible.contains(where: { $0.id == id }) else { return }
+        chooseRemovalMode = true; removeFiles = false; removeID = id
+    }
+    func confirmRemoval(withFiles requestedMode: Bool? = nil) {
         guard !busy, let id = removeID else { return }
-        let withFiles = removeFiles
+        let withFiles = requestedMode ?? removeFiles
         removeID = nil
         if !withFiles { command(id, "remove"); return }
         busy = true

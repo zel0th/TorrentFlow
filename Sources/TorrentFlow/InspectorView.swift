@@ -164,8 +164,30 @@ private struct InspectorTrackers: View {
                 Spacer()
                 Button(L10n.text("Добавить трекеры…")) { adding = true }.controlSize(.small).disabled(store.busy)
             }.font(.system(size: 12)).padding(.horizontal, 18).frame(height: 37)
+            if !(transfer.dnsFailedTrackers?.isEmpty ?? true) {
+                Label {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(L10n.text("Не удалось разрешить имена некоторых трекеров."))
+                        if let available = transfer.dhtAvailable {
+                            Text(available ? L10n.text("DHT доступен для поиска пиров.") : L10n.text("DHT сейчас недоступен для этой загрузки."))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
+                .font(.system(size: 12))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 7)
+            }
             Table(trackers) {
                 TableColumn(L10n.text("Адрес трекера")) { tracker in Text(tracker.id).textSelection(.enabled).help(tracker.id) }
+                TableColumn(L10n.text("Статус")) { tracker in
+                    if transfer.dnsFailedTrackers?.contains(tracker.id) == true {
+                        Text(L10n.text("Ошибка DNS")).foregroundStyle(.orange)
+                    }
+                }.width(min: 95, ideal: 115)
             }
             .tableStyle(.inset(alternatesRowBackgrounds: true))
             .overlay {

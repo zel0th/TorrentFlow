@@ -4,17 +4,27 @@ import TorrentBridge
 final class TorrentEngine: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.zel0th.TorrentFlow.engine", qos: .utility)
     private var handle: TFEngine?
+    let startupProxy: SOCKS5Proxy
+    private let startupError: String
     static let version: String = { let v = String(cString: tf_version()); return v.hasSuffix(".0") ? String(v.dropLast(2)) : v }()
-    init(root: URL) {
+    init(root: URL, proxy: SOCKS5Proxy = SOCKS5Proxy()) {
+        startupProxy = proxy.route
+        startupError = proxy.enabled && !proxy.isUsable
+            ? "Некорректный адрес SOCKS5. Исправьте его в настройках сети и перезапустите приложение."
+            : "Не удалось запустить движок libtorrent"
         let state = root.appendingPathComponent("Resume", isDirectory: true).path
         let drafts = root.appendingPathComponent("Drafts", isDirectory: true).path
-        handle = queue.sync { tf_create(state, drafts) }
+        handle = queue.sync {
+            guard proxy.enabled else { return tf_create(state, drafts) }
+            guard proxy.isUsable, let host = proxy.validatedHost else { return nil }
+            return tf_create_with_proxy(state, drafts, host, Int32(proxy.port))
+        }
     }
     func request(_ operation: @escaping @Sendable (TFEngine?) -> UnsafeMutablePointer<CChar>?) async throws -> EngineResponse {
         let data: Data = try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
                 guard let handle, let string = operation(handle) else {
-                    continuation.resume(throwing: EngineFailure(message: "Не удалось запустить движок libtorrent")); return
+                    continuation.resume(throwing: EngineFailure(message: startupError)); return
                 }
                 let data = Data(String(cString: string).utf8)
                 tf_free(string)

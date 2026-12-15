@@ -87,6 +87,7 @@ class Tracker {
 public:
     std::atomic<bool> online{true};
     std::atomic<int> requests{0};
+    std::atomic<int> socksGreetings{0};
     unsigned short port=0;
     explicit Tracker(unsigned short seedPort,int delayMs=0,bool silent=false):peerPort(seedPort),responseDelayMs(delayMs),blackhole(silent) {
         listener=socket(AF_INET,SOCK_STREAM,0);
@@ -109,7 +110,10 @@ private:
             while(request.find("\r\n\r\n")==std::string::npos && request.size()<32768) {
                 auto count=recv(client,buffer,sizeof(buffer),0);if(count<=0)break;request.append(buffer,count);
             }
-            if(!request.empty())++requests;
+            if(!request.empty()) {
+                if(static_cast<unsigned char>(request.front())==5) ++socksGreetings;
+                else ++requests;
+            }
             for(int elapsed=0;running&&elapsed<responseDelayMs;elapsed+=20)std::this_thread::sleep_for(20ms);
             if(!running||blackhole){shutdown(client,SHUT_RDWR);close(client);continue;}
             std::string body;
@@ -399,6 +403,33 @@ int main(int argc,char **argv){@autoreleasepool {try {
     {std::ifstream in(existing/"unrelated.txt");std::string text;std::getline(in,text);check(text=="Keep this unrelated user file","unrelated destination file preserved");}
     check(!path::exists(existing/names[1]),"existing destination still excludes unselected file");
     success(tf_command(engine,id.UTF8String,"remove"));tf_destroy(engine);
+#ifndef TF_021_LATENCY_ONLY
+    // A fake SOCKS5 handshake endpoint rejects the handshake by talking HTTP.
+    // The target tracker can be reached directly over loopback, so any fallback
+    // would be visible independently of DHT and internet access.
+    Tracker rejectingSOCKS(seeder.listen_port());
+    Tracker directBypassGuard(seeder.listen_port());
+    auto proxyState=(path::path(root)/"proxy-state").string();
+    auto proxyDrafts=(path::path(root)/"proxy-drafts").string();
+    check(tf_create_with_proxy(proxyState.c_str(),proxyDrafts.c_str(),"",1080)==nullptr,"invalid proxy cannot construct a direct session");
+    TFEngine proxied=tf_create_with_proxy(proxyState.c_str(),proxyDrafts.c_str(),"127.0.0.1",rejectingSOCKS.port);
+    check(proxied,"SOCKS5 session starts in isolated state");
+    // All opt-ins below are deliberately true: routine config cannot switch a
+    // SOCKS5 session back to direct mode or enable discovery on the local network.
+    success(tf_configure(proxied,R"({"dht":true,"lsd":true,"portMapping":true,"port":54988,"connections":80})"));
+    auto proxiedMagnet=baseMagnet+"&tr="+encoded(directBypassGuard.url());
+    auto proxiedID=success(tf_stage(proxied,proxiedMagnet.c_str()))[@"id"];
+    for(int i=0;i<100 && rejectingSOCKS.socksGreetings==0;++i) {
+        (void)snapshot(proxied,proxiedID);
+        std::this_thread::sleep_for(50ms);
+    }
+    check(rejectingSOCKS.socksGreetings>0,"tracker request starts a SOCKS5 handshake");
+    std::this_thread::sleep_for(1500ms);
+    check(directBypassGuard.requests==0,"a failed SOCKS5 handshake never contacts the tracker directly");
+    auto proxySnapshot=snapshot(proxied,proxiedID);
+    check(![proxySnapshot[@"hasMetadata"] boolValue] && [proxySnapshot[@"downloaded"] longLongValue]==0,"no payload or metadata escapes via a fallback");
+    tf_destroy(proxied);
+#endif
     std::cout<<"ALL "<<checks<<" TRACKER-DISCOVERY CHECKS PASSED; libtorrent "<<tf_version()<<std::endl;
     return 0;
 } catch(std::exception const& ex){std::cerr<<"FAIL "<<ex.what()<<std::endl;return 1;} }}

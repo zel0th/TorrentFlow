@@ -45,10 +45,15 @@ struct MainView: View {
         .alert(L10n.text("Не удалось выполнить операцию"), isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {
             Button(L10n.text("Понятно"), role: .cancel) { store.error = nil }
         } message: { Text(store.error ?? "") }
-        .confirmationDialog(store.removeFiles ? L10n.text("Удалить загрузку вместе с файлами?") : L10n.text("Удалить загрузку из списка?"), isPresented: Binding(get: { store.removeID != nil }, set: { if !$0 { store.removeID = nil } }), titleVisibility: .visible) {
-            Button(store.removeFiles ? L10n.text("Переместить файлы в Корзину") : L10n.text("Удалить из списка"), role: .destructive) { store.confirmRemoval() }.disabled(store.busy)
+        .confirmationDialog(store.chooseRemovalMode ? L10n.text("Удалить") : store.removeFiles ? L10n.text("Удалить загрузку вместе с файлами?") : L10n.text("Удалить загрузку из списка?"), isPresented: Binding(get: { store.removeID != nil }, set: { if !$0 { store.removeID = nil } }), titleVisibility: .visible) {
+            if store.chooseRemovalMode {
+                Button(L10n.text("Удалить из списка")) { store.confirmRemoval(withFiles: false) }.disabled(store.busy)
+                Button(L10n.text("Переместить файлы в Корзину"), role: .destructive) { store.confirmRemoval(withFiles: true) }.disabled(store.busy)
+            } else {
+                Button(store.removeFiles ? L10n.text("Переместить файлы в Корзину") : L10n.text("Удалить из списка"), role: .destructive) { store.confirmRemoval() }.disabled(store.busy)
+            }
             Button(L10n.text("Отмена"), role: .cancel) { store.removeID = nil }
-        } message: { Text(store.removeFiles ? L10n.text("Файлы этой загрузки будут перемещены в Корзину, а задача исчезнет из списка. Файлы можно восстановить из Корзины.") : L10n.text("Загруженные файлы останутся на диске.")) }
+        } message: { if !store.chooseRemovalMode { Text(store.removeFiles ? L10n.text("Файлы этой загрузки будут перемещены в Корзину, а задача исчезнет из списка. Файлы можно восстановить из Корзины.") : L10n.text("Загруженные файлы останутся на диске.")) } }
         .dropDestination(for: URL.self) { urls, _ in
             let accepted = urls.filter { $0.scheme == "magnet" || $0.pathExtension.lowercased() == "torrent" }
             store.importSources(accepted.map { $0.isFileURL ? $0.path : $0.absoluteString }); return !accepted.isEmpty
@@ -75,6 +80,15 @@ struct MainView: View {
                         TransferRow(transfer: transfer).tag(transfer.id)
                             .contextMenu { transferActions(transfer) }
                     }
+                }
+                .onKeyPress(keys: [.delete, .deleteForward], phases: .down) { press in
+                    guard press.modifiers.isEmpty,
+                          !(NSApp.keyWindow?.firstResponder is NSTextView),
+                          !(NSApp.keyWindow?.firstResponder is NSTextField),
+                          let id = store.selectedID, store.visible.contains(where: { $0.id == id })
+                    else { return .ignored }
+                    store.requestRemovalChoice(id)
+                    return .handled
                 }
                 .listStyle(.inset)
                 .scrollContentBackground(.hidden)
@@ -172,8 +186,8 @@ struct TransferRow: View {
         let _ = locale
         HStack(alignment: .top, spacing: 14) {
             Image(systemName: transfer.complete ? "checkmark.circle.fill" : transfer.paused ? "pause.circle.fill" : "arrow.down.circle.fill")
-                .font(.system(size: 32, weight: .light)).symbolRenderingMode(.hierarchical).foregroundStyle(color).frame(width: 38).padding(.top, 6)
-            VStack(alignment: .leading, spacing: 9) {
+                .font(.system(size: 32, weight: .light)).symbolRenderingMode(.hierarchical).foregroundStyle(color).frame(width: 38).padding(.top, 3)
+            VStack(alignment: .leading, spacing: 7) {
                 HStack {
                     Text(transfer.name).font(.system(size: 15, weight: .semibold)).lineLimit(1)
                     Spacer(minLength: 10)
@@ -194,7 +208,7 @@ struct TransferRow: View {
                     Text(L10n.format("Пиры: %lld · Сиды: %lld", Int64(transfer.peers), Int64(transfer.seeds)))
                 }.font(.system(size: 12)).monospacedDigit().foregroundStyle(.secondary)
             }
-        }.padding(.vertical, 13).padding(.horizontal, 4)
+        }.padding(.vertical, 9).padding(.horizontal, 4)
         .accessibilityElement(children: .combine)
     }
 }

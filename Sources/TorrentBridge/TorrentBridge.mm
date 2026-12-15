@@ -10,6 +10,8 @@
 #include <libtorrent/read_resume_data.hpp>
 #include <libtorrent/write_resume_data.hpp>
 #include <libtorrent/alert_types.hpp>
+#include <libtorrent/announce_entry.hpp>
+#include <boost/asio/error.hpp>
 #include <libtorrent/version.hpp>
 #include <libtorrent/peer_info.hpp>
 #if __has_include("GeoIP.hpp")
@@ -39,6 +41,23 @@ static char *json(id obj) {
 }
 static char *ok() { return json(@{@"ok":@YES}); }
 static char *failure(std::string const& message) { return json(@{@"ok":@NO, @"error":ns(message)}); }
+static bool isTrackerDNSError(lt::error_code const& error) {
+    return error == boost::asio::error::host_not_found
+        || error == boost::asio::error::host_not_found_try_again
+        || error == boost::asio::error::no_data
+        || error == boost::asio::error::no_recovery;
+}
+
+static bool trackerHasDNSFailure(lt::announce_entry const& tracker) {
+    bool failed = false;
+    for (auto const& endpoint : tracker.endpoints) {
+        for (auto const& hash : endpoint.info_hashes) {
+            if (hash.start_sent && !hash.last_error) return false;
+            failed |= isTrackerDNSError(hash.last_error);
+        }
+    }
+    return failed;
+}
 struct Entry {
     std::string id;
     bool draft = true;
@@ -50,28 +69,40 @@ struct LogRecord {
     std::uint64_t id;
     double timestamp;
     std::string level, message, torrentID;
+    std::string dnsTracker;
+    int occurrences = 1;
 };
 struct Engine {
     std::unique_ptr<lt::session> session;
     std::map<std::string, Entry> entries;
     std::string state, staging;
     double ratioLimit = 0;
+    const bool usesSOCKS5;
     std::deque<LogRecord> logs;
     std::uint64_t nextLogID = 1;
     std::size_t logBytes = 0;
     std::chrono::steady_clock::time_point lastDHTSave{};
-    void log(std::string level, std::string message, std::string torrentID = {}) {
+    void log(std::string level, std::string message, std::string torrentID = {}, std::string dnsTracker = {}) {
         if(message.empty()) return;
         if(message.size()>4096) message.resize(4096);
         double now=std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
-        if(!logs.empty()) {
+        if(!dnsTracker.empty()) {
+            // Interface and protocol variants are one tracker failure in this burst.
+            // Keep the first engine message as evidence, and count the repeated reports.
+            for(auto it=logs.rbegin();it!=logs.rend() && now-it->timestamp<5;++it) {
+                if(it->torrentID==torrentID && it->dnsTracker==dnsTracker) {
+                    if(it->occurrences<std::numeric_limits<int>::max()) ++it->occurrences;
+                    return;
+                }
+            }
+        } else if(!logs.empty()) {
             auto const& last=logs.back();
             if(last.level==level && last.message==message && last.torrentID==torrentID && now-last.timestamp<5) return;
         }
-        logBytes+=message.size()+torrentID.size();
-        logs.push_back({nextLogID++,now,std::move(level),std::move(message),std::move(torrentID)});
+        logBytes+=message.size()+torrentID.size()+dnsTracker.size();
+        logs.push_back({nextLogID++,now,std::move(level),std::move(message),std::move(torrentID),std::move(dnsTracker)});
         while(logs.size()>2000 || logBytes>1024*1024) {
-            logBytes-=logs.front().message.size()+logs.front().torrentID.size(); logs.pop_front();
+            logBytes-=logs.front().message.size()+logs.front().torrentID.size()+logs.front().dnsTracker.size(); logs.pop_front();
         }
     }
     std::vector<lt::alert*> drain() {
@@ -84,6 +115,11 @@ struct Engine {
             }
             std::string level=bool(a->category() & lt::alert_category::error)?"error":"info";
             if(a->type()==lt::tracker_warning_alert::alert_type || bool(a->category() & lt::alert_category::performance_warning)) level="warning";
+            if(auto const* error=lt::alert_cast<lt::tracker_error_alert>(a);
+               !id.empty() && error && isTrackerDNSError(error->error)) {
+                log("error",error->message(),id,error->tracker_url());
+                continue;
+            }
             log(level,a->message(),id);
         }
         return alerts;
@@ -104,11 +140,12 @@ struct Engine {
         }
         throw std::runtime_error("Превышено время ожидания: "+operation);
     }
-    Engine(std::string s, std::string d): state(s), staging(d) {
+    Engine(std::string s, std::string d, std::string const& proxyHost = {}, int proxyPort = 0)
+        : state(s), staging(d), usesSOCKS5(!proxyHost.empty()) {
         path::create_directories(state);
         path::create_directories(staging);
         lt::settings_pack cfg;
-        cfg.set_str(lt::settings_pack::user_agent, std::string("TorrentFlow/0.2.3 libtorrent/") + LIBTORRENT_VERSION);
+        cfg.set_str(lt::settings_pack::user_agent, std::string("TorrentFlow/0.2.4 libtorrent/") + LIBTORRENT_VERSION);
         cfg.set_int(lt::settings_pack::alert_mask, lt::alert_category::error | lt::alert_category::status | lt::alert_category::storage | lt::alert_category::tracker | lt::alert_category::port_mapping | lt::alert_category::performance_warning);
         cfg.set_int(lt::settings_pack::alert_queue_size, 1000);
         cfg.set_int(lt::settings_pack::connections_limit, 400);
@@ -121,6 +158,24 @@ struct Engine {
         // first tracker/tier before a healthy fallback can reveal a metadata peer.
         cfg.set_bool(lt::settings_pack::announce_to_all_tiers, true);
         cfg.set_bool(lt::settings_pack::announce_to_all_trackers, true);
+        if (usesSOCKS5) {
+            cfg.set_int(lt::settings_pack::proxy_type, lt::settings_pack::socks5);
+            cfg.set_str(lt::settings_pack::proxy_hostname, proxyHost);
+            cfg.set_int(lt::settings_pack::proxy_port, proxyPort);
+            cfg.set_bool(lt::settings_pack::proxy_hostnames, true);
+            cfg.set_bool(lt::settings_pack::proxy_peer_connections, true);
+            cfg.set_bool(lt::settings_pack::proxy_tracker_connections, true);
+            // Set these before instantiating the session: restored jobs must never
+            // open a direct route (including early discovery/mapping on startup).
+            cfg.set_bool(lt::settings_pack::enable_dht, false);
+            cfg.set_str(lt::settings_pack::dht_bootstrap_nodes, "");
+            cfg.set_bool(lt::settings_pack::enable_lsd, false);
+            cfg.set_bool(lt::settings_pack::enable_upnp, false);
+            cfg.set_bool(lt::settings_pack::enable_natpmp, false);
+            cfg.set_bool(lt::settings_pack::enable_incoming_tcp, false);
+            cfg.set_bool(lt::settings_pack::enable_incoming_utp, false);
+            cfg.set_bool(lt::settings_pack::enable_outgoing_utp, false);
+        }
         lt::session_params initial(cfg);
         auto cache=path::path(state)/"dht.session";
         try {
@@ -306,6 +361,10 @@ static std::string normalizedTracker(NSString *input) {
 
 extern "C" {
 TFEngine tf_create(const char *state, const char *staging) { try { return new Engine(state, staging); } catch (...) { return nullptr; } }
+TFEngine tf_create_with_proxy(const char *state, const char *staging, const char *host, int port) {
+    if (!host || !*host || port < 1 || port > 65535) return nullptr;
+    try { return new Engine(state, staging, host, port); } catch (...) { return nullptr; }
+}
 void tf_destroy(TFEngine opaque) { if(!opaque)return; auto e=static_cast<Engine*>(opaque); try{e->save();}catch(...){} delete e; }
 const char *tf_version(void) { return LIBTORRENT_VERSION; }
 void tf_free(char *s) { free(s); }
@@ -393,12 +452,20 @@ char *tf_snapshot_scoped(TFEngine opaque, const char *selected) {
                 }
             }
             NSMutableArray *trackers=[NSMutableArray array];
-            if(h.is_valid()) for(auto const& t:h.trackers()) [trackers addObject:ns(t.url)];
+            NSMutableArray *dnsFailedTrackers=[NSMutableArray array];
+            std::set<std::string> seenDNS;
+            if(h.is_valid()) for(auto const& t:h.trackers()) {
+                [trackers addObject:ns(t.url)];
+                if(trackerHasDNSFailure(t) && seenDNS.insert(t.url).second) [dnsFailedTrackers addObject:ns(t.url)];
+            }
             else for(auto const& t:item.params.trackers) [trackers addObject:ns(t)];
+            bool const dhtAvailable=dnsFailedTrackers.count>0 && h.is_valid()
+                && !(s.flags & lt::torrent_flags::disable_dht) && (!ti || !ti->priv())
+                && e.session->is_dht_running();
             // Discovery precedes the handshake. Keep the inspector's connected
             // peer count separate from the addresses known to this draft.
             bool const hasKnownPeers = item.draft && !ti && (s.list_peers > 0 || s.num_peers > 0);
-            [items addObject:@{@"id":ns(id),@"draft":@(item.draft),@"name":ns(name),@"phase":ns(phase),@"hasMetadata":@(ti!=nullptr),@"hasKnownPeers":@(hasKnownPeers),@"size":@(ti?ti->total_size():0),@"wanted":@(s.total_wanted),@"done":@(s.total_wanted_done),@"downloadRate":@(s.download_payload_rate),@"uploadRate":@(s.upload_payload_rate),@"downloaded":@(s.all_time_download),@"uploaded":@(s.all_time_upload),@"peers":@(s.num_peers),@"seeds":@(s.num_seeds),@"ratio":@(ratio),@"destination":ns(s.save_path),@"error":ns(s.errc?s.errc.message():""),@"hash":ns(hashOf(h.is_valid()?h.info_hashes():item.params.ti->info_hashes())),@"files":files,@"trackers":trackers}];
+            [items addObject:@{@"id":ns(id),@"draft":@(item.draft),@"name":ns(name),@"phase":ns(phase),@"hasMetadata":@(ti!=nullptr),@"hasKnownPeers":@(hasKnownPeers),@"size":@(ti?ti->total_size():0),@"wanted":@(s.total_wanted),@"done":@(s.total_wanted_done),@"downloadRate":@(s.download_payload_rate),@"uploadRate":@(s.upload_payload_rate),@"downloaded":@(s.all_time_download),@"uploaded":@(s.all_time_upload),@"peers":@(s.num_peers),@"seeds":@(s.num_seeds),@"ratio":@(ratio),@"destination":ns(s.save_path),@"error":ns(s.errc?s.errc.message():""),@"hash":ns(hashOf(h.is_valid()?h.info_hashes():item.params.ti->info_hashes())),@"files":files,@"trackers":trackers,@"dnsFailedTrackers":dnsFailedTrackers,@"dhtAvailable":@(dhtAvailable)}];
         }
         return json(@{@"ok":@YES,@"items":items});
     } catch(std::exception const& ex) { return loggedFailure(opaque,ex.what()); } }
@@ -609,10 +676,10 @@ char *tf_configure(TFEngine opaque,const char *input) {
         p.set_int(lt::settings_pack::download_rate_limit,std::max(0,down)*1024);
         p.set_int(lt::settings_pack::upload_rate_limit,std::max(0,up)*1024);
         p.set_int(lt::settings_pack::connections_limit,std::max(20,[d[@"connections"] intValue]));
-        p.set_bool(lt::settings_pack::enable_dht,[d[@"dht"] boolValue]);
-        p.set_bool(lt::settings_pack::enable_lsd,[d[@"lsd"] boolValue]);
-        p.set_bool(lt::settings_pack::enable_upnp,[d[@"portMapping"] boolValue]);
-        p.set_bool(lt::settings_pack::enable_natpmp,[d[@"portMapping"] boolValue]);
+        p.set_bool(lt::settings_pack::enable_dht,!e.usesSOCKS5 && [d[@"dht"] boolValue]);
+        p.set_bool(lt::settings_pack::enable_lsd,!e.usesSOCKS5 && [d[@"lsd"] boolValue]);
+        p.set_bool(lt::settings_pack::enable_upnp,!e.usesSOCKS5 && [d[@"portMapping"] boolValue]);
+        p.set_bool(lt::settings_pack::enable_natpmp,!e.usesSOCKS5 && [d[@"portMapping"] boolValue]);
         int port=[d[@"port"] intValue]; if(port<1024 || port>65535) return loggedFailure(opaque,"Порт должен быть от 1024 до 65535");
         p.set_str(lt::settings_pack::listen_interfaces,"0.0.0.0:"+std::to_string(port)+",[::]:"+std::to_string(port));
         int encryption=[d[@"requireEncryption"] boolValue]?lt::settings_pack::pe_forced:lt::settings_pack::pe_enabled;
@@ -652,7 +719,7 @@ char *tf_details_filtered(TFEngine opaque,const char *identifier,int includePeer
         }
         if(includeLogs) for(auto const& l:e.logs) {
             if(!id.empty() && !l.torrentID.empty() && id!=l.torrentID) continue;
-            [logs addObject:@{@"id":@(l.id),@"timestamp":@(l.timestamp),@"level":ns(l.level),@"message":ns(l.message),@"torrentID":ns(l.torrentID)}];
+            [logs addObject:@{@"id":@(l.id),@"timestamp":@(l.timestamp),@"level":ns(l.level),@"message":ns(l.message),@"torrentID":ns(l.torrentID),@"occurrences":@(l.occurrences)}];
         }
         return json(@{@"ok":@YES,@"peers":peers,@"logs":logs});
     } catch(std::exception const& ex) { return loggedFailure(opaque,ex.what()); } }

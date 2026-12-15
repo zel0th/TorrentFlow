@@ -97,20 +97,54 @@ struct SettingsView: View {
         }.padding(18)
     }
     private var network: some View {
-        VStack(alignment: .leading, spacing: 17) {
-            PanelTitle(title: L10n.text("Сеть"), subtitle: L10n.text("Подключения к пирам и входящий порт"))
-            GroupBox {
-                Grid(alignment: .leading, horizontalSpacing: 22, verticalSpacing: 14) {
-                    GridRow { Text(L10n.text("Входящий порт")); TextField("51413", value: bounded($store.preferences.port, 1024...65535), format: .number.grouping(.never)).frame(width: 100).textFieldStyle(.roundedBorder) }
-                    GridRow { Text(L10n.text("Максимум соединений")); TextField("400", value: bounded($store.preferences.connections, 20...5000), format: .number.grouping(.never)).frame(width: 100).textFieldStyle(.roundedBorder) }
-                }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
-            }
-            Toggle(L10n.text("Автоматическая переадресация порта · UPnP / NAT-PMP"), isOn: $store.preferences.portMapping)
-            HStack(spacing: 35) { Toggle(L10n.text("Поиск пиров через DHT"), isOn: $store.preferences.dht); Toggle(L10n.text("Локальные пиры · LSD"), isOn: $store.preferences.lsd) }
-            Toggle(L10n.text("Требовать шифрование соединений с пирами"), isOn: $store.preferences.requireEncryption)
-            Text(L10n.text("По умолчанию шифрование предпочтительно. Требование шифрования может уменьшить число доступных пиров. Обмен пирами PEX включён.")).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Spacer()
-        }.padding(18)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 13) {
+                PanelTitle(title: L10n.text("Сеть"), subtitle: L10n.text("Подключения к пирам и входящий порт"))
+                GroupBox {
+                    Grid(alignment: .leading, horizontalSpacing: 22, verticalSpacing: 14) {
+                        GridRow { Text(L10n.text("Входящий порт")); TextField("51413", value: bounded($store.preferences.port, 1024...65535), format: .number.grouping(.never)).frame(width: 100).textFieldStyle(.roundedBorder).disabled(store.engine.startupProxy.enabled) }
+                        GridRow { Text(L10n.text("Максимум соединений")); TextField("400", value: bounded($store.preferences.connections, 20...5000), format: .number.grouping(.never)).frame(width: 100).textFieldStyle(.roundedBorder) }
+                    }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                VStack(alignment: .leading, spacing: 9) {
+                    Toggle(L10n.text("Автоматическая переадресация порта · UPnP / NAT-PMP"), isOn: $store.preferences.portMapping)
+                    HStack(spacing: 35) { Toggle(L10n.text("Поиск пиров через DHT"), isOn: $store.preferences.dht); Toggle(L10n.text("Локальные пиры · LSD"), isOn: $store.preferences.lsd) }
+                }.disabled(store.engine.startupProxy.enabled)
+                Toggle(L10n.text("Требовать шифрование соединений с пирами"), isOn: $store.preferences.requireEncryption)
+                Text(L10n.text("По умолчанию шифрование предпочтительно. Требование шифрования может уменьшить число доступных пиров. Обмен пирами PEX включён.")).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                socks5Settings
+            }.padding(18)
+        }
+    }
+    private var socks5Settings: some View {
+        let saved = store.preferences.socks5Proxy
+        let current = store.engine.startupProxy
+        return GroupBox(L10n.text("Прокси TorrentFlow")) {
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle(L10n.text("Использовать SOCKS5"), isOn: $store.preferences.socks5Proxy.enabled)
+                if saved.enabled {
+                    HStack {
+                        TextField(L10n.text("Хост прокси"), text: $store.preferences.socks5Proxy.host)
+                            .textFieldStyle(.roundedBorder)
+                        TextField(L10n.text("Порт прокси"), value: bounded($store.preferences.socks5Proxy.port, 1...65535), format: .number.grouping(.never))
+                            .textFieldStyle(.roundedBorder).frame(width: 100)
+                    }
+                    if !saved.isUsable {
+                        Label(L10n.text("Укажите имя хоста или IP-адрес прокси и порт."), systemImage: "exclamationmark.triangle")
+                            .font(.caption).foregroundStyle(Color.orange)
+                    }
+                }
+                if saved.route != current {
+                    Text(L10n.text("Изменения вступят в силу после перезапуска TorrentFlow.")).font(.callout).foregroundStyle(.secondary)
+                }
+                Text(L10n.text("Укажи доверенный SOCKS5 без имени и пароля. Если прокси недоступен, прямого подключения не будет. Системные DNS и VPN не меняются."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if saved.enabled || current.enabled {
+                    Text(L10n.text("В режиме SOCKS5 отключены DHT, локальный поиск пиров, входящие подключения и переадресация портов. Для UDP-трекеров сервер должен поддерживать UDP ASSOCIATE."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
     private func number(_ title: String, value: Binding<Int>) -> some View {
         HStack { Text(title); TextField("0", value: bounded(value, 0...1_000_000), format: .number.grouping(.never)).textFieldStyle(.roundedBorder).frame(width: 100) }

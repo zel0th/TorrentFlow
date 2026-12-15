@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import SwiftUI
 
 typealias ViewState<Value> = SwiftUI.State<Value>
@@ -42,6 +47,11 @@ struct Transfer: Decodable, Identifiable, Sendable, Equatable {
     let hash: String
     let files: [TorrentFile]
     let trackers: [String]
+    var dnsFailedTrackers: [String]? = nil
+    var dhtAvailable: Bool? = nil
+    var hasTrackerDNSWarning: Bool {
+        phase == "downloading" && downloadRate == 0 && peers == 0 && !(dnsFailedTrackers?.isEmpty ?? true)
+    }
     var displayName: String { draft && !hasMetadata && name == "Magnet · получение метаданных" ? L10n.text(name) : name }
     var progress: Double { wanted > 0 ? min(1, Double(done) / Double(wanted)) : 0 }
     var paused: Bool { phase == "paused" }
@@ -54,7 +64,9 @@ struct Transfer: Decodable, Identifiable, Sendable, Equatable {
         case "checking": L10n.text("Проверка файлов…")
         case "seeding": L10n.text("Раздаётся")
         case "error": L10n.message(error)
-        default: downloadRate > 0 ? L10n.text("Загружается") : L10n.text("Поиск пиров…")
+        default:
+            hasTrackerDNSWarning ? L10n.text("Ошибка DNS у трекеров")
+                : downloadRate > 0 ? L10n.text("Загружается") : L10n.text("Поиск пиров…")
         }
     }
     var eta: String {
@@ -90,7 +102,12 @@ struct LogEntry: Decodable, Identifiable, Sendable, Equatable {
     let level: String
     let message: String
     let torrentID: String
-    var displayMessage: String { L10n.message(message) }
+    let occurrences: Int?
+    var displayMessage: String {
+        let detail = L10n.message(message)
+        guard let occurrences, occurrences > 1 else { return detail }
+        return L10n.format("%@ · сообщений: %lld", detail, Int64(occurrences))
+    }
 }
 struct EngineFailure: LocalizedError {
     let message: String
@@ -108,10 +125,42 @@ enum TransferFilter: String, CaseIterable, Identifiable {
         case .downloading: t.phase == "downloading" || t.phase == "metadata" || t.phase == "checking"
         case .seeding: t.phase == "seeding"
         case .paused: t.paused
-        case .error: !t.error.isEmpty
+        case .error: !t.error.isEmpty || t.hasTrackerDNSWarning
         }
     }
 }
+/// Only an address is stored: SOCKS5 authentication is intentionally unsupported.
+struct SOCKS5Proxy: Codable, Equatable, Sendable {
+    var enabled = false
+    var host = ""
+    var port = 1080
+
+    var validatedHost: String? {
+        var address = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if address.hasPrefix("["), address.hasSuffix("]") { address = String(address.dropFirst().dropLast()) }
+        guard !address.isEmpty, address.utf8.count <= 253 else { return nil }
+        if address.contains(":") {
+            var parsed = in6_addr()
+            return address.withCString { inet_pton(AF_INET6, $0, &parsed) } == 1 ? address : nil
+        }
+        let name = address.hasSuffix(".") ? address.dropLast() : address[...]
+        let labels = name.split(separator: ".", omittingEmptySubsequences: false)
+        guard !labels.isEmpty, labels.allSatisfy({ label in
+            let ascii = label.utf8
+            return !ascii.isEmpty && ascii.count <= 63 && ascii.first != 45 && ascii.last != 45 &&
+                ascii.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 }
+        }) else { return nil }
+        return address
+    }
+    var isUsable: Bool { validatedHost != nil && (1...65535).contains(port) }
+    var route: Self {
+        guard enabled else { return Self() }
+        var canonical = self
+        canonical.host = validatedHost ?? host
+        return canonical
+    }
+}
+
 struct Preferences: Codable, Equatable, Sendable {
     var downloadPath = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!.path
     var startImmediately = true
@@ -126,6 +175,7 @@ struct Preferences: Codable, Equatable, Sendable {
     var altUp = 128
     var ratioLimit = 0.0
     var connections = 400
+    var socks5Proxy = SOCKS5Proxy()
     var dht = true
     var lsd = true
     var portMapping = true
@@ -137,7 +187,7 @@ struct Preferences: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case downloadPath, startImmediately, appearance, language, filterFont, confirmRemove
         case downLimit, upLimit, alternate, altDown, altUp, ratioLimit, connections
-        case dht, lsd, portMapping, port, requireEncryption, preventSleepWhileDownloading
+        case dht, lsd, portMapping, port, requireEncryption, preventSleepWhileDownloading, socks5Proxy
     }
     // New settings must not reset existing preferences.v1 records when their key is absent.
     init(from decoder: Decoder) throws {
@@ -156,6 +206,10 @@ struct Preferences: Codable, Equatable, Sendable {
         altUp = try c.decodeIfPresent(Int.self, forKey: .altUp) ?? altUp
         ratioLimit = try c.decodeIfPresent(Double.self, forKey: .ratioLimit) ?? ratioLimit
         connections = try c.decodeIfPresent(Int.self, forKey: .connections) ?? connections
+        if c.contains(.socks5Proxy) {
+            // A corrupted saved proxy record must not silently switch to a direct session.
+            socks5Proxy = (try? c.decode(SOCKS5Proxy.self, forKey: .socks5Proxy)) ?? SOCKS5Proxy(enabled: true)
+        }
         dht = try c.decodeIfPresent(Bool.self, forKey: .dht) ?? dht
         lsd = try c.decodeIfPresent(Bool.self, forKey: .lsd) ?? lsd
         portMapping = try c.decodeIfPresent(Bool.self, forKey: .portMapping) ?? portMapping

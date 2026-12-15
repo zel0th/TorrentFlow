@@ -5,6 +5,8 @@ extern "C" {
 #endif
 typedef void *TFEngine;
 TFEngine tf_create(const char *state_directory, const char *draft_directory);
+// Startup-only to prevent restored torrents from making a direct attempt first.
+TFEngine tf_create_with_proxy(const char *state_directory, const char *draft_directory, const char *host, int port);
 void tf_destroy(TFEngine engine);
 const char *tf_version(void);
 char *tf_stage(TFEngine engine, const char *source);

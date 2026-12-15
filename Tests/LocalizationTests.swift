@@ -70,6 +70,17 @@ final class LocalizationChangeFlag: @unchecked Sendable {
         check(L10n.message("Восстановлен локальный кэш DHT: 42 узлов") == "Local DHT cache restored: 42 nodes", "diagnostic prefix and suffix translate together")
         check(L10n.message("server: Небезопасный путь файла: " + untouchedName) == "server: Небезопасный путь файла: " + untouchedName, "unrecognized third-party messages are not rewritten")
         check(L10n.message("Восстановлен локальный кэш DHT: 42 different suffix") == "Восстановлен локальный кэш DHT: 42 different suffix", "diagnostic templates require the complete suffix")
+        let stalledSnapshot = #"{"id":"test","draft":false,"name":"Fixture","phase":"downloading","hasMetadata":true,"hasKnownPeers":false,"size":1024,"wanted":1024,"done":0,"downloadRate":0,"uploadRate":0,"downloaded":0,"uploaded":0,"peers":0,"seeds":0,"ratio":0,"destination":"/tmp/test","error":"","hash":"test","files":[],"trackers":["http://tracker.invalid/announce"],"dnsFailedTrackers":["http://tracker.invalid/announce"],"dhtAvailable":true}"#
+        let stalled = try JSONDecoder().decode(Transfer.self, from: Data(stalledSnapshot.utf8))
+        check(stalled.status == "Tracker DNS error" && TransferFilter.error.matches(stalled) && stalled.dhtAvailable == true,
+              "stalled DNS failure is visible without implying DHT is off")
+        let downloading = try JSONDecoder().decode(Transfer.self, from: Data(stalledSnapshot.replacingOccurrences(of: #""downloadRate":0"#, with: #""downloadRate":1024"#).utf8))
+        check(downloading.status == "Downloading" && !TransferFilter.error.matches(downloading),
+              "tracker DNS failure does not mark a working download as failed")
+        let oldLog = try JSONDecoder().decode(LogEntry.self, from: Data(#"{"id":1,"timestamp":0,"level":"error","message":"example","torrentID":"test"}"#.utf8))
+        let groupedLog = try JSONDecoder().decode(LogEntry.self, from: Data(#"{"id":2,"timestamp":0,"level":"error","message":"example","torrentID":"test","occurrences":3}"#.utf8))
+        check(oldLog.displayMessage == "example" && groupedLog.displayMessage == "example · 3 reports",
+              "grouped log retains the engine message and count")
         check(L10n.resourceURL("Help", withExtension: "html")?.path.contains("en.lproj") == true, "Help follows the explicit language")
         let help = try String(contentsOf: L10n.resourceURL("Help", withExtension: "html")!, encoding: .utf8)
         check(help.contains("lang=\"en\"") && help.contains("Quiet Mode"), "English Help contains translated instructions")
@@ -92,6 +103,20 @@ final class LocalizationChangeFlag: @unchecked Sendable {
         chosen.language = "en"
         let restored = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(chosen))
         check(restored == chosen, "explicit language persists with the complete settings record")
+        check(!old.socks5Proxy.enabled, "old preferences never opt into proxy mode")
+        let proxy = SOCKS5Proxy(enabled: true, host: " [2001:db8::1] ", port: 1080)
+        check(proxy.isUsable && proxy.route.host == "2001:db8::1", "valid IPv6 proxy brackets are removed")
+        check(SOCKS5Proxy(enabled: true, host: "proxy.example.test").isUsable, "trusted hostname is accepted")
+        check(!SOCKS5Proxy(enabled: true, host: "https://proxy.example.test").isUsable, "proxy field rejects a URL")
+        check(!SOCKS5Proxy(enabled: true, host: "user:secret@proxy.example.test").isUsable, "proxy field rejects credentials")
+        check(!SOCKS5Proxy(enabled: true, host: "proxy.example.test", port: 65536).isUsable, "invalid proxy port is rejected")
+        check(SOCKS5Proxy(host: "previous.example.test", port: 1234).route == SOCKS5Proxy(), "disabled routes ignore saved endpoint")
+        let malformedProxy = try JSONDecoder().decode(Preferences.self, from: Data(#"{"socks5Proxy":{"enabled":true,"host":99,"port":1080}}"#.utf8))
+        check(malformedProxy.socks5Proxy.enabled && !malformedProxy.socks5Proxy.isUsable, "malformed saved proxy cannot become direct")
+        var withProxy = Preferences()
+        withProxy.socks5Proxy = proxy
+        let proxyRoundTrip = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(withProxy))
+        check(proxyRoundTrip.socks5Proxy == proxy, "proxy settings survive a restart")
         let invalid = try JSONDecoder().decode(Preferences.self, from: Data(#"{"language":"unsupported","upLimit":99}"#.utf8))
         check(invalid.language == "system" && invalid.upLimit == 99, "unsupported persisted language retains other settings")
         print("ALL \(checks) LOCALIZATION CHECKS PASSED")
