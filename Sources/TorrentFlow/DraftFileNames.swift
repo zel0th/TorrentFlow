@@ -14,14 +14,17 @@ enum DraftFileNames {
         }
     }
 
-    /// Check every managed path, including skipped files: torrent pieces may span file boundaries.
-    static func firstIssue(in files: [(index: Int, path: String, name: String)], overrides: [Int: String]) -> Issue? {
+    /// Unchanged names from the torrent don't need editing when the file is skipped.
+    /// Still check collisions for all destinations and validate every explicit rename.
+    static func firstIssue(in files: [(index: Int, path: String, name: String)], overrides: [Int: String], skipped: Set<Int> = []) -> Issue? {
         var destinations: [String: Int] = [:]
         for file in files {
             let name = overrides[file.index] ?? file.name
-            if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .empty(file.index) }
-            if name == "." || name == ".." || name.contains("/") || name.contains(":") || name.unicodeScalars.contains(where: { $0.value == 0 }) {
-                return .invalid(file.index)
+            if !skipped.contains(file.index) || overrides[file.index] != nil {
+                if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .empty(file.index) }
+                if name == "." || name == ".." || name.contains("/") || name.contains(":") || name.unicodeScalars.contains(where: { $0.value == 0 }) {
+                    return .invalid(file.index)
+                }
             }
             let parent = (file.path as NSString).deletingLastPathComponent
             let fullPath = parent.isEmpty ? name : parent + "/" + name

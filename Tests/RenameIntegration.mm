@@ -108,7 +108,7 @@ static std::vector<int> findIndices(NSDictionary *transfer) {
     for(NSDictionary *file in transfer[@"files"]){NSString *name=file[@"path"];int index=[file[@"index"] intValue];
         if([name hasSuffix:@"/first.bin"])indices[0]=index;
         if([name hasSuffix:@"/second.bin"])indices[1]=index;
-        if([name hasSuffix:@"/excluded.bin"])indices[2]=index;
+        if([name hasSuffix:@"/excluded:1.bin"])indices[2]=index;
     }
     check(indices[0]>=0&&indices[1]>=0&&indices[2]>=0,"original file indices resolved");return indices;
 }
@@ -116,7 +116,7 @@ int main(int argc,char **argv){@autoreleasepool {try {
     std::string root=argc>1?argv[1]:"/tmp/torrentflow-rename-regression";
     check(!path::exists(root),"fresh rename test directory");path::create_directories(root);
     auto source=path::path(root)/"source";
-    std::vector<std::string> original={"RenamePack/first.bin","RenamePack/second.bin","RenamePack/Sub/excluded.bin"};
+    std::vector<std::string> original={"RenamePack/first.bin","RenamePack/second.bin","RenamePack/Sub/excluded:1.bin"};
     lt::file_storage layout;
     for(int i=0;i<3;++i){auto file=source/original[i];path::create_directories(file.parent_path());std::string content(262149,char('R'+i));
         for(int n=0;n<int(content.size());n+=29)content[n]=char((n+i)%255);
@@ -174,21 +174,21 @@ int main(int argc,char **argv){@autoreleasepool {try {
     path::create_symlink(outside/"marker.txt",leafTarget/"RenamePack/link.bin");
     invalid(@{firstKey:@"link.bin"},"symlink leaf rejected",leafTarget);
     check(read(outside/"marker.txt")=="Outside marker","symlink leaf target unchanged");
-    NSDictionary *names=@{firstKey:@"Первый.mkv",secondKey:@"renamed second.bin",ns(key(indices[2])):@"Не загружать.bin"};
+    NSDictionary *names=@{firstKey:@"Первый.mkv",secondKey:@"renamed second.bin"};
     auto namesJSON=jsonNames(names);
     success(tf_commit_with_names(e,id.UTF8String,destination.c_str(),priorities.data(),int(priorities.size()),0,namesJSON.c_str()));
     auto paused=snapshot(e,id);check([paused[@"phase"] isEqual:@"paused"],"renamed torrent can be added on pause");
     check(currentFilePath(paused,indices[0])=="RenamePack/Первый.mkv","torrent snapshot exposes renamed selected path");
-    check(currentFilePath(paused,indices[2])=="RenamePack/Sub/Не загружать.bin","excluded rename preserves original parent directory");
+    check(currentFilePath(paused,indices[2])==original[2],"excluded colon basename needs no rename");
     success(tf_command(e,id.UTF8String,"resume"));wait(e,id,true);
     check(same(source/original[0],destination/"RenamePack/Первый.mkv"),"renamed torrent first file byte-identical");
     check(same(source/original[1],destination/"RenamePack/renamed second.bin"),"renamed torrent second file byte-identical");
     check(!path::exists(destination/original[0])&&!path::exists(destination/original[1]),"original selected basenames not created");
-    check(!path::exists(destination/"RenamePack/Sub/Не загружать.bin"),"renamed excluded file not downloaded");
+    check(!path::exists(destination/original[2]),"excluded colon file not downloaded");
     success(tf_command(e,id.UTF8String,"pause"));success(tf_save(e));tf_destroy(e);
     e=tf_create(state.c_str(),drafts.c_str());auto restored=snapshot(e,id);
     check(restored!=nil,"renamed torrent restored");
-    check(currentFilePath(restored,indices[0])=="RenamePack/Первый.mkv"&&currentFilePath(restored,indices[2])=="RenamePack/Sub/Не загружать.bin","resume restores selected and excluded rename mappings");
+    check(currentFilePath(restored,indices[0])=="RenamePack/Первый.mkv"&&currentFilePath(restored,indices[2])==original[2],"resume restores selected rename and leaves skipped path unchanged");
     check([restored[@"phase"] isEqual:@"paused"],"renamed torrent paused state restored");
     success(tf_command(e,id.UTF8String,"remove"));
     std::string magnet=lt::make_magnet_uri(seed)+"&x.pe=127.0.0.1:"+std::to_string(seeder.listen_port());

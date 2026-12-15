@@ -36,7 +36,8 @@ struct AddTransferView: View {
     }
     var body: some View {
         let _ = locale
-        let issue = DraftFileNames.firstIssue(in: selectable.map { ($0.index, $0.path, $0.name) }, overrides: names)
+        let skipped = Set(priorities.compactMap { $0.value == 0 ? $0.key : nil })
+        let issue = DraftFileNames.firstIssue(in: selectable.map { ($0.index, $0.path, $0.name) }, overrides: names, skipped: skipped)
         let blockedFile = selectable.first { $0.index == issue?.fileIndex }
         let revealedFile = selectable.first { $0.index == revealedFileIndex }
         VStack(spacing: 0) {

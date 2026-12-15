@@ -27,6 +27,9 @@ import Foundation
         precondition(DraftFileNames.firstIssue(in: files, overrides: [17: "OTHER.ttf"])?.fileIndex == 42)
         precondition(DraftFileNames.firstIssue(in: files, overrides: [17: "Smudger LET Plain-1.0.ttf"]) == nil)
         precondition(DraftFileNames.firstIssue(in: files, overrides: [17: "Video.mkv"]) == nil)
-        print("PASS: blocked file indexes, nested paths and rename validation")
+        precondition(DraftFileNames.firstIssue(in: files, overrides: [:], skipped: [17]) == nil)
+        precondition(DraftFileNames.firstIssue(in: files, overrides: [17: "bad:name.ttf"], skipped: [17]) == .invalid(17))
+        precondition(DraftFileNames.firstIssue(in: files, overrides: [17: "Other.ttf"], skipped: [17]) == .duplicate(first: 17, second: 42))
+        print("PASS: blocked file indexes, skipped originals, nested paths and rename validation")
     }
 }
