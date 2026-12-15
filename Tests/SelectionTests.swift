@@ -10,6 +10,23 @@ import Foundation
         for (selected, visible, expected) in cases {
             precondition(TransferSelection.resolve(selected, visibleIDs: visible) == expected)
         }
+        testDraftNames()
         print("PASS: \(cases.count) selection checks (restore, remove, filter, empty list)")
+    }
+
+    private static func testDraftNames() {
+        let font = (17, "Torrent/Bonus/Fonts/Smudger LET Plain:1.0.ttf", "Smudger LET Plain:1.0.ttf")
+        let movie = (23, "Torrent/Video.mkv", "Video.mkv")
+        let otherFont = (42, "Torrent/Bonus/Fonts/Other.ttf", "Other.ttf")
+        let files = [movie, font, otherFont]
+        precondition(DraftFileNames.firstIssue(in: files, overrides: [:]) == .invalid(17))
+        precondition(DraftFileNames.firstIssue(in: files, overrides: [17: " "]) == .empty(17))
+        precondition(DraftFileNames.firstIssue(in: files, overrides: [17: ".."]) == .invalid(17))
+        precondition(DraftFileNames.firstIssue(in: files, overrides: [17: "folder/file.ttf"]) == .invalid(17))
+        precondition(DraftFileNames.firstIssue(in: files, overrides: [17: "OTHER.ttf"]) == .duplicate(first: 17, second: 42))
+        precondition(DraftFileNames.firstIssue(in: files, overrides: [17: "OTHER.ttf"])?.fileIndex == 42)
+        precondition(DraftFileNames.firstIssue(in: files, overrides: [17: "Smudger LET Plain-1.0.ttf"]) == nil)
+        precondition(DraftFileNames.firstIssue(in: files, overrides: [17: "Video.mkv"]) == nil)
+        print("PASS: blocked file indexes, nested paths and rename validation")
     }
 }

@@ -10,6 +10,7 @@ struct AddTransferView: View {
     @ViewState private var free: Int64?
     @ViewState private var search = ""
     @ViewState private var names: [Int: String] = [:]
+    @ViewState private var revealedFileIndex: Int?
     @ViewState private var submissionError: String?
     private var draft: Transfer? { store.draft }
     private var files: [TorrentFile] { draft?.files ?? [] }
@@ -22,28 +23,22 @@ struct AddTransferView: View {
             $0.path.localizedCaseInsensitiveContains(search) || (names[$0.index]?.localizedCaseInsensitiveContains(search) ?? false)
         })
     }
-    private var renameError: String? {
-        var destinations: [String: TorrentFile] = [:]
-        for file in selectable {
-            let name = names[file.index] ?? file.name
-            if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return L10n.format("У файла «%@» не задано имя.", file.name)
-            }
-            if name == "." || name == ".." || name.contains("/") || name.contains(":") || name.unicodeScalars.contains(where: { $0.value == 0 }) {
-                return L10n.format("Имя файла «%@» не должно быть «.» или «..» и содержать /, : или нулевой символ.", file.name)
-            }
-            let parent = (file.path as NSString).deletingLastPathComponent
-            let fullPath = parent.isEmpty ? name : parent + "/" + name
-            let key = fullPath.precomposedStringWithCanonicalMapping.folding(options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
-            if let other = destinations[key] {
-                return L10n.format("Файлы «%@» и «%@» получат одинаковый путь. Измените одно из имён.", other.name, file.name)
-            }
-            destinations[key] = file
+    private func renameMessage(for issue: DraftFileNames.Issue, file: TorrentFile) -> String {
+        switch issue {
+        case .empty:
+            return L10n.format("У файла «%@» не задано имя.", file.name)
+        case .invalid:
+            return L10n.format("Имя файла «%@» не должно быть «.» или «..» и содержать /, : или нулевой символ.", file.name)
+        case .duplicate(let first, _):
+            let otherName = selectable.first { $0.index == first }?.name ?? ""
+            return L10n.format("Файлы «%@» и «%@» получат одинаковый путь. Измените одно из имён.", otherName, file.name)
         }
-        return nil
     }
     var body: some View {
         let _ = locale
+        let issue = DraftFileNames.firstIssue(in: selectable.map { ($0.index, $0.path, $0.name) }, overrides: names)
+        let blockedFile = selectable.first { $0.index == issue?.fileIndex }
+        let revealedFile = selectable.first { $0.index == revealedFileIndex }
         VStack(spacing: 0) {
             HStack(spacing: 16) {
                 Image(systemName: "arrow.down.document.fill").font(.system(size: 34)).foregroundStyle(FlowStyle.accent)
@@ -62,7 +57,11 @@ struct AddTransferView: View {
                 HStack {
                     Text(L10n.text("Содержимое торрента")).font(.system(size: 15, weight: .semibold))
                     Spacer()
-                    TextField(L10n.text("Найти файл"), text: $search).textFieldStyle(.roundedBorder).frame(width: 225)
+                    if revealedFile != nil {
+                        Button(L10n.text("Вернуться к списку")) { revealedFileIndex = nil }
+                    } else {
+                        TextField(L10n.text("Найти файл"), text: $search).textFieldStyle(.roundedBorder).frame(width: 225)
+                    }
                 }
                 HStack(spacing: 12) {
                     Button(L10n.text("Выбрать все")) { setAll(4) }.disabled(!hasMetadata)
@@ -81,10 +80,27 @@ struct AddTransferView: View {
                     if hasMetadata {
                         ScrollView {
                             LazyVStack(spacing: 1) {
-                                ForEach(tree) { node in FileTreeRow(node: node, priorities: $priorities, depth: 0, renameNames: $names) }
+                                if let file = revealedFile {
+                                    let folder = (file.path as NSString).deletingLastPathComponent
+                                    if !folder.isEmpty {
+                                        Text(folder).font(.caption).foregroundStyle(.secondary)
+                                            .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                                            .padding(.horizontal, 8).padding(.vertical, 4)
+                                    }
+                                    FileTreeRow(
+                                        node: FileNode(id: file.path, name: file.name, indices: [file.index], size: file.size, children: nil),
+                                        priorities: $priorities, depth: 0, renameNames: $names,
+                                        invalidIndex: issue?.fileIndex
+                                    ).id(file.index)
+                                } else {
+                                    ForEach(tree) { node in
+                                        FileTreeRow(node: node, priorities: $priorities, depth: 0, renameNames: $names, invalidIndex: issue?.fileIndex)
+                                    }
+                                }
                             }.padding(8)
                         }
-                        .overlay { if tree.isEmpty { ContentUnavailableView(L10n.text("Файлы не найдены"), systemImage: "doc.text.magnifyingglass", description: Text(L10n.text("Измените поисковый запрос."))) } }
+                        .id(revealedFileIndex)
+                        .overlay { if revealedFile == nil && tree.isEmpty { ContentUnavailableView(L10n.text("Файлы не найдены"), systemImage: "doc.text.magnifyingglass", description: Text(L10n.text("Измените поисковый запрос."))) } }
                     } else {
                         VStack(spacing: 16) {
                             ProgressView().controlSize(.large)
@@ -111,7 +127,19 @@ struct AddTransferView: View {
                     Text(L10n.text("Для полной загрузки может не хватить места. Существующие файлы будут проверены; при нехватке места задача остановится с ошибкой."))
                         .foregroundStyle(.orange).font(.callout).fixedSize(horizontal: false, vertical: true)
                 }
-                if let message = renameError ?? submissionError {
+                if let issue, let file = blockedFile {
+                    let message = renameMessage(for: issue, file: file)
+                    HStack(alignment: .top, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Label(message, systemImage: "exclamationmark.circle.fill")
+                                .font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                            Text(file.path).font(.caption).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle).help(file.path).textSelection(.enabled)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        Button(L10n.text("Показать файл")) { revealedFileIndex = file.index }
+                            .disabled(revealedFileIndex == file.index)
+                    }
+                } else if let message = submissionError {
                     Label(message, systemImage: "exclamationmark.circle.fill")
                         .font(.callout).foregroundStyle(.red).lineLimit(2).help(message)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -136,7 +164,7 @@ struct AddTransferView: View {
                         }
                     }
                 }.buttonStyle(.glassProminent).tint(FlowStyle.accent).keyboardShortcut(.defaultAction)
-                    .disabled(!hasMetadata || selected.isEmpty || path.isEmpty || renameError != nil || store.busy)
+                    .disabled(!hasMetadata || selected.isEmpty || path.isEmpty || issue != nil || store.busy)
             }.padding(20).flowChrome()
         }.frame(width: 900, height: 680)
         .onAppear { path = store.preferences.downloadPath; start = store.preferences.startImmediately; initialize(); updateSpace() }
@@ -160,6 +188,7 @@ struct FileTreeRow: View {
     @Binding var priorities: [Int: Int]
     var depth: Int
     var renameNames: Binding<[Int: String]>? = nil
+    var invalidIndex: Int? = nil
     @ViewState private var editingName = false
     @ViewState private var expanded = true
     private var values: [Int] { node.indices.map { priorities[$0] ?? 4 } }
@@ -167,6 +196,7 @@ struct FileTreeRow: View {
     private var title: String { Set(values).count == 1 ? (FilePriority(rawValue: values.first ?? 4)?.title ?? L10n.text("Обычный")) : L10n.text("Разные") }
     private var fileIndex: Int? { node.children == nil && node.indices.count == 1 ? node.indices.first : nil }
     private var displayedName: String { fileIndex.flatMap { renameNames?.wrappedValue[$0] } ?? node.name }
+    private var isInvalidFile: Bool { fileIndex.map { $0 == invalidIndex } ?? false }
     private var renamed: Bool { displayedName != node.name }
     private var nameBinding: Binding<String> {
         Binding(get: { displayedName }, set: { value in
@@ -183,7 +213,7 @@ struct FileTreeRow: View {
                         .frame(minWidth: 55, maxWidth: .infinity).frame(height: 24)
                 } else {
                     Text(displayedName.isEmpty ? L10n.text("Имя не задано") : displayedName)
-                        .foregroundStyle(displayedName.isEmpty ? Color.red : Color.primary)
+                        .foregroundStyle(isInvalidFile || displayedName.isEmpty ? Color.red : Color.primary)
                         .font(.system(size: 13)).lineLimit(1).truncationMode(.middle)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .help(renamed ? L10n.format("Исходное имя: %@\nНовое имя: %@", node.name, displayedName) : node.id)
@@ -225,9 +255,9 @@ struct FileTreeRow: View {
                 } label: { Text(title).font(.system(size: 12)).frame(width: 113, alignment: .leading) }
                 .frame(width: 135).menuStyle(.borderlessButton)
             }.padding(.leading, CGFloat(depth) * 18).padding(.horizontal, 5).frame(height: 33)
-                .background(checkboxState == 0 ? Color.clear : FlowStyle.accent.opacity(0.035), in: .rect(cornerRadius: 5))
+                .background(isInvalidFile ? Color.red.opacity(0.10) : (checkboxState == 0 ? Color.clear : FlowStyle.accent.opacity(0.035)), in: .rect(cornerRadius: 5))
             if expanded, let children = node.children {
-                ForEach(children) { child in FileTreeRow(node: child, priorities: $priorities, depth: depth + 1, renameNames: renameNames) }
+                ForEach(children) { child in FileTreeRow(node: child, priorities: $priorities, depth: depth + 1, renameNames: renameNames, invalidIndex: invalidIndex) }
             }
         }
     }
