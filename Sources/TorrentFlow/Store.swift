@@ -54,6 +54,7 @@ import UniformTypeIdentifiers
     private var advancingDraft = false
     private var importing = false
     private var sources: [String] = []
+    private var trackerMetadataPaths = Set<String>()
     private var refreshing = false
     private var refreshRequested = false
     private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
@@ -196,12 +197,26 @@ import UniformTypeIdentifiers
         panel.prompt = L10n.text("Открыть")
         if panel.runModal() == .OK { importSources(panel.urls.map(\.path)) }
     }
+    @discardableResult
+    func importTrackerTorrent(_ url: URL) -> Bool {
+        // Own only the random temporary folder created by the tracker WebView.
+        guard TrackerSearchPolicy.ownsTemporaryMetadata(url) else { return false }
+        trackerMetadataPaths.insert(url.path)
+        importSources([url.path])
+        return true
+    }
     func importSources(_ new: [String]) {
         sources.append(contentsOf: new)
         guard !importing else { return }; importing = true
         Task {
             while !sources.isEmpty {
                 let source = sources.removeFirst()
+                let temporaryTrackerFile = trackerMetadataPaths.remove(source) != nil
+                defer {
+                    if temporaryTrackerFile {
+                        try? FileManager.default.removeItem(at: URL(fileURLWithPath: source).deletingLastPathComponent())
+                    }
+                }
                 do {
                     let id = try await engine.stage(source)
                     await refresh()

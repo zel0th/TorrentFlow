@@ -1,0 +1,179 @@
+import Foundation
+
+/// Only independently confirmed public configuration from the AMO extension
+/// 0.9.32 is used. This is not a general browser, tracker announce proxy, or VPN.
+enum TrackerRoute: String, CaseIterable, Identifiable, Sendable {
+    case officialProxy, systemRoute
+    var id: Self { self }
+}
+enum TrackerSearchPolicy {
+    static let forumHost = "rutracker.org"
+    static let proxyHost = "ps1.blockme.site"
+    static let proxyPort: UInt16 = 443
+    static let webHosts = ["rutracker.org", "rutracker.wiki", "api.rutracker.cc", "rep.rutracker.cc", "static.rutracker.cc"]
+    static let maximumTorrentBytes = 64 * 1024 * 1024
+    static let forumBase = URL(string: "https://rutracker.org/forum/")!
+    static let loginURL = URL(string: "https://rutracker.org/forum/login.php")!
+    static func allowsWebResource(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              webHosts.contains(host),
+              url.port == nil || url.port == 443,
+              url.user == nil, url.password == nil else { return false }
+        return true
+    }
+    static func allowsForumNavigation(_ url: URL) -> Bool {
+        guard allowsWebResource(url), url.host?.lowercased() == forumHost,
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
+        // Canonical forum endpoints only; don't navigate to a generic redirector.
+        return ["/forum/", "/forum/index.php", "/forum/tracker.php", "/forum/viewtopic.php",
+                "/forum/login.php", "/forum/dl.php", "/forum/captcha.php"].contains(parts.percentEncodedPath)
+    }
+    static func searchURL(_ value: String) -> URL? {
+        let term = String(value.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100))
+        guard !term.isEmpty else { return nil }
+        var c = URLComponents()
+        c.scheme = "https"; c.host = forumHost; c.path = "/forum/tracker.php"
+        c.queryItems = [URLQueryItem(name: "nm", value: term)]
+        return c.url
+    }
+    static func topicID(_ url: URL, path: String) -> String? {
+        guard allowsForumNavigation(url),
+              let c = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              c.percentEncodedPath == path, c.fragment == nil else { return nil }
+        let items = c.queryItems ?? []
+        let ids = items.filter { $0.name == "t" }
+        guard ids.count == 1, let id = ids.first?.value,
+              !id.isEmpty, id.count <= 12, id.utf8.allSatisfy({ (48...57).contains($0) }),
+              Int64(id).map({ $0 > 0 }) == true else { return nil }
+        return id
+    }
+    static func allowsTorrent(_ url: URL, forTopic id: String? = nil) -> Bool {
+        guard let actual = topicID(url, path: "/forum/dl.php") else { return false }
+        return id == nil || actual == id
+    }
+    static func allowsPagination(_ url: URL) -> Bool {
+        guard allowsForumNavigation(url),
+              let c = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              c.percentEncodedPath == "/forum/tracker.php", c.fragment == nil else { return false }
+        let offsets = (c.queryItems ?? []).filter { $0.name == "start" }.compactMap(\.value)
+        guard offsets.count == 1, let offset = Int(offsets[0]), offset >= 0, offset <= 100_000 else { return false }
+        return true
+    }
+    static func allowsMagnet(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "magnet", url.absoluteString.utf8.count <= 16_384,
+              url.host == nil, url.user == nil, url.password == nil,
+              let c = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              c.path.isEmpty, c.fragment == nil else { return false }
+        return (c.queryItems ?? []).filter { $0.name == "xt" }.compactMap(\.value).contains { value in
+            let lower = value.lowercased()
+            let hex = CharacterSet(charactersIn: "0123456789abcdef")
+            if lower.hasPrefix("urn:btih:") {
+                let hash = String(lower.dropFirst(9))
+                let base32 = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz234567")
+                return (hash.count == 40 && hash.unicodeScalars.allSatisfy(hex.contains)) ||
+                    (hash.count == 32 && hash.unicodeScalars.allSatisfy(base32.contains))
+            }
+            if lower.hasPrefix("urn:btmh:1220") {
+                let hash = String(lower.dropFirst(13))
+                return hash.count == 64 && hash.unicodeScalars.allSatisfy(hex.contains)
+            }
+            return false
+        }
+    }
+    static func validTorrentResponse(url: URL?, mime: String?, suggestedFilename: String?, length: Int64) -> Bool {
+        guard let url, allowsTorrent(url),
+              length <= Int64(maximumTorrentBytes), length != 0 else { return false }
+        let type = mime?.lowercased() ?? ""
+        return type == "application/x-bittorrent" ||
+            (type == "application/octet-stream" && (suggestedFilename ?? "").lowercased().hasSuffix(".torrent"))
+    }
+    static func validTorrentBytes(_ data: Data) -> Bool {
+        // Full bencode and torrent validation stays with the existing libtorrent stage path.
+        data.count > 16 && data.count <= maximumTorrentBytes &&
+            data.first == 100 && data.last == 101 &&
+            data.range(of: Data("4:info".utf8)) != nil
+    }
+    static func ownsTemporaryMetadata(_ url: URL, temporaryRoot: URL = FileManager.default.temporaryDirectory) -> Bool {
+        let folder = url.deletingLastPathComponent()
+        let prefix = "TorrentFlowTracker-"
+        guard url.isFileURL, url.lastPathComponent == "metadata.torrent",
+              folder.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path ==
+                temporaryRoot.resolvingSymlinksInPath().standardizedFileURL.path,
+              folder.lastPathComponent.hasPrefix(prefix),
+              UUID(uuidString: String(folder.lastPathComponent.dropFirst(prefix.count))) != nil
+        else { return false }
+        let folderValues = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        let fileValues = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        return folderValues?.isDirectory == true && folderValues?.isSymbolicLink != true &&
+            fileValues?.isRegularFile == true && fileValues?.isSymbolicLink != true &&
+            (fileValues?.fileSize ?? Int.max) <= maximumTorrentBytes
+    }
+    /// Reject third-party and cleartext network loads even when the system proxy is selected.
+    /// No allow rule exists for another port, a suffix look-alike, user-info, or HTTP.
+    static var contentRulesJSON: String {
+        var rules: [[String: [String: String]]] = [
+            ["trigger": ["url-filter": ".*"], "action": ["type": "block"]]
+        ]
+        for host in webHosts {
+            let exact = host.replacingOccurrences(of: ".", with: "\\.")
+            for suffix in ["/", ":443/"] {
+                rules.append(["trigger": ["url-filter": "^https://" + exact + suffix],
+                              "action": ["type": "ignore-previous-rules"]])
+            }
+        }
+        let data = try! JSONSerialization.data(withJSONObject: rules, options: [.sortedKeys])
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+struct TrackerResult: Codable, Equatable, Identifiable, Sendable {
+    let title: String
+    let topicURL: URL
+    let downloadURL: URL?
+    let sizeBytes: Int64?
+    let seeds: Int?
+    let dateEpoch: Double?
+    var id: URL { topicURL }
+    var date: Date? { dateEpoch.map(Date.init(timeIntervalSince1970:)) }
+
+    func sanitized() -> Self? {
+        let cleaned = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(400))
+        guard !cleaned.isEmpty, let id = TrackerSearchPolicy.topicID(topicURL, path: "/forum/viewtopic.php") else { return nil }
+        let download = downloadURL.flatMap { TrackerSearchPolicy.allowsTorrent($0, forTopic: id) ? $0 : nil }
+        return Self(title: cleaned, topicURL: topicURL, downloadURL: download,
+                    sizeBytes: sizeBytes.flatMap { $0 >= 0 ? $0 : nil },
+                    seeds: seeds.flatMap { $0 >= 0 ? $0 : nil },
+                    dateEpoch: dateEpoch.flatMap { $0.isFinite && $0 >= 0 && $0 <= 8_000_000_000 ? $0 : nil })
+    }
+}
+struct TrackerPage: Decodable, Sendable {
+    let rows: [TrackerResult]
+    let previous: URL?
+    let next: URL?
+    let loginRequired: Bool
+    let recognised: Bool
+    let explicitEmpty: Bool
+    let challenge: Bool
+    var sanitizedRows: [TrackerResult] {
+        var seen = Set<String>()
+        return rows.prefix(250).compactMap { $0.sanitized() }.filter {
+            guard let id = TrackerSearchPolicy.topicID($0.topicURL, path: "/forum/viewtopic.php") else { return false }
+            return seen.insert(id).inserted
+        }
+    }
+}
+struct TrackerFilters: Sendable {
+    var title = ""
+    var minBytes: Int64 = 0
+    var minSeeds = 0
+    var maxAgeDays = 0
+    func accepts(_ r: TrackerResult, now: Date = Date()) -> Bool {
+        if !title.isEmpty && !r.title.localizedCaseInsensitiveContains(title) { return false }
+        if minBytes > 0 && (r.sizeBytes ?? -1) < minBytes { return false }
+        if minSeeds > 0 && (r.seeds ?? -1) < minSeeds { return false }
+        if maxAgeDays > 0 {
+            guard let date = r.date, date <= now, now.timeIntervalSince(date) <= Double(maxAgeDays) * 86400 else { return false }
+        }
+        return true
+    }
+}

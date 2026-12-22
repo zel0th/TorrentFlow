@@ -1,0 +1,11 @@
+Upstream reference only: РуТрекер — официальный плагин от RuTracker.org,
+Rutracker, Firefox add-on GUID rto@rto.rto, version 0.9.32.
+https://addons.mozilla.org/ru/firefox/addon/rutracker-add-on/
+https://addons.mozilla.org/api/v5/addons/addon/rutracker-add-on/
+The AMO listing declares Mozilla Public License Version 2.0:
+https://www.mozilla.org/MPL/2.0/
+The add-on XPI and its source/bundles are not redistributed here.
+TorrentFlow's native search implementation is independently authored; public
+proxy endpoint/domain facts and tracker search URL were verified from the
+upstream package, with attribution. See Documentation/RuTracker-study.md.
+No endorsement from the upstream operator is asserted.

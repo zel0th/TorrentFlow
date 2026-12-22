@@ -10,6 +10,7 @@ import AppKit
 @main struct TorrentFlowApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @StateObject private var store = AppStore.shared
+    @Environment(\.openWindow) private var openWindow
     init() {
         if let cert = Bundle.main.path(forResource: "cacert", ofType: "pem") { setenv("SSL_CERT_FILE", cert, 0) }
     }
@@ -26,6 +27,7 @@ import AppKit
                 CommandGroup(replacing: .newItem) {
                     Button(L10n.text("Открыть торрент…"), action: store.openFiles).keyboardShortcut("o")
                     Button(L10n.text("Открыть magnet-ссылку…")) { store.showMagnet = true }.keyboardShortcut("l")
+                    Button(L10n.text("Поиск RuTracker…")) { openWindow(id: "rutracker-search") }.keyboardShortcut("f", modifiers: [.command, .shift])
                 }
                 CommandMenu(L10n.text("Загрузки")) {
                     Button(L10n.text("Возобновить выбранную")) { if let t = store.selected { store.command(t.id, "resume") } }.disabled(store.selected == nil)
@@ -42,6 +44,10 @@ import AppKit
                 CommandGroup(after: .toolbar) { Button(L10n.text("Показать инспектор")) { store.inspector.toggle() }.keyboardShortcut("i", modifiers: [.command, .option]) }
                 CommandGroup(replacing: .help) { Button(L10n.text("Справка TorrentFlow")) { if let url = L10n.resourceURL("Help", withExtension: "html") { NSWorkspace.shared.open(url) } } }
             }
+        Window(L10n.text("Поиск RuTracker"), id: "rutracker-search") {
+            TrackerSearchView(store: store)
+                .tint(FlowStyle.accent).environment(\.locale, L10n.locale)
+        }.defaultSize(width: 1050, height: 760)
         Settings { SettingsView(store: store).tint(FlowStyle.accent).environment(\.locale, L10n.locale) }
     }
 }

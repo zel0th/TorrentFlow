@@ -3,6 +3,7 @@ import AppKit
 
 struct MainView: View {
     @Environment(\.locale) private var locale
+    @Environment(\.openWindow) private var openWindow
     @ObservedObject var store: AppStore
     var body: some View {
         let _ = locale
@@ -31,6 +32,9 @@ struct MainView: View {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button(action: store.openFiles) { Label(L10n.text("Открыть торрент"), systemImage: "plus") }.help(L10n.text("Открыть торрент · ⌘O"))
                 Button { store.showMagnet = true } label: { Label(L10n.text("Magnet-ссылка"), systemImage: "link") }.help(L10n.text("Открыть magnet-ссылку · ⌘L"))
+                Button { openWindow(id: "rutracker-search") } label: {
+                    Label(L10n.text("Поиск RuTracker"), systemImage: "magnifyingglass")
+                }.help(L10n.text("Поиск RuTracker…"))
                 Divider()
                 Button { if let t = store.selected { store.command(t.id, t.paused ? "resume" : "pause") } } label: { Label(store.selected?.paused == true ? L10n.text("Возобновить") : L10n.text("Пауза"), systemImage: store.selected?.paused == true ? "play.fill" : "pause.fill") }.disabled(store.selected == nil)
                 Menu {

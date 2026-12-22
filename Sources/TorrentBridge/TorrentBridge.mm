@@ -192,7 +192,7 @@ struct Engine {
         path::create_directories(state);
         path::create_directories(staging);
         lt::settings_pack cfg;
-        cfg.set_str(lt::settings_pack::user_agent, std::string("TorrentFlow/0.2.5 libtorrent/") + LIBTORRENT_VERSION);
+        cfg.set_str(lt::settings_pack::user_agent, std::string("TorrentFlow/0.2.6 libtorrent/") + LIBTORRENT_VERSION);
         cfg.set_int(lt::settings_pack::alert_mask, lt::alert_category::error | lt::alert_category::status | lt::alert_category::storage | lt::alert_category::tracker | lt::alert_category::port_mapping | lt::alert_category::performance_warning);
         cfg.set_int(lt::settings_pack::alert_queue_size, 1000);
         cfg.set_int(lt::settings_pack::connections_limit, 400);
