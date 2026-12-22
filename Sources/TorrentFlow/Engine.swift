@@ -4,22 +4,43 @@ import TorrentBridge
 final class TorrentEngine: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.zel0th.TorrentFlow.engine", qos: .utility)
     private var handle: TFEngine?
+    private var networkTimer: DispatchSourceTimer?
     let startupProxy: SOCKS5Proxy
+    let startupInterface: InterfaceProfile
     private let startupError: String
     static let version: String = { let v = String(cString: tf_version()); return v.hasSuffix(".0") ? String(v.dropLast(2)) : v }()
-    init(root: URL, proxy: SOCKS5Proxy = SOCKS5Proxy()) {
+    init(root: URL, proxy: SOCKS5Proxy = SOCKS5Proxy(), interface: InterfaceProfile = InterfaceProfile(), port: Int = 51413) {
         startupProxy = proxy.route
-        startupError = proxy.enabled && !proxy.isUsable
+        startupInterface = interface.route
+        startupError = proxy.enabled && interface.enabled
+            ? "Нельзя объединить SOCKS5 и привязку к интерфейсу."
+            : proxy.enabled && !proxy.isUsable
             ? "Некорректный адрес SOCKS5. Исправьте его в настройках сети и перезапустите приложение."
             : "Не удалось запустить движок libtorrent"
         let state = root.appendingPathComponent("Resume", isDirectory: true).path
         let drafts = root.appendingPathComponent("Drafts", isDirectory: true).path
         handle = queue.sync {
+            guard !(proxy.enabled && interface.enabled) else { return nil }
+            if interface.enabled {
+                return tf_create_with_interface(state, drafts, interface.name, interface.signature, Int32(clamping: port))
+            }
             guard proxy.enabled else { return tf_create(state, drafts) }
             guard proxy.isUsable, let host = proxy.validatedHost else { return nil }
             return tf_create_with_proxy(state, drafts, host, Int32(proxy.port))
         }
+        if interface.enabled && handle != nil {
+            // Independent of the SwiftUI poll and modal panels. Bridge access stays serialized.
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500), leeway: .milliseconds(100))
+            timer.setEventHandler { [weak self] in
+                guard let handle = self?.handle else { return }
+                tf_poll_network(handle)
+            }
+            networkTimer = timer
+            timer.resume()
+        }
     }
+    deinit { networkTimer?.cancel() }
     func request(_ operation: @escaping @Sendable (TFEngine?) -> UnsafeMutablePointer<CChar>?) async throws -> EngineResponse {
         let data: Data = try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
@@ -36,9 +57,25 @@ final class TorrentEngine: @unchecked Sendable {
         return result
     }
     func snapshot() async throws -> [Transfer] { try await request { tf_snapshot($0) }.items ?? [] }
-    func summary(selectedID: String?) async throws -> [Transfer] {
+    func summary(selectedID: String?) async throws -> EngineResponse {
         let id = selectedID ?? ""
-        return try await request { h in id.withCString { tf_snapshot_scoped(h, $0) } }.items ?? []
+        return try await request { h in id.withCString { tf_snapshot_scoped(h, $0) } }
+    }
+    // This works even when invalid startup settings prevented engine creation.
+    func interfaceInventory() async throws -> InterfaceInventory {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    guard let string = tf_network_interfaces() else { throw EngineFailure(message: "Интерфейсы не удалось проверить") }
+                    defer { tf_free(string) }
+                    let response = try JSONDecoder().decode(EngineResponse.self, from: Data(String(cString: string).utf8))
+                    guard response.ok, let inventory = response.inventory else {
+                        throw EngineFailure(message: response.error ?? "Интерфейсы не удалось проверить")
+                    }
+                    continuation.resume(returning: inventory)
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
     }
     func details(_ identifier: String?, includePeers: Bool = true, includeLogs: Bool = true) async throws -> EngineResponse {
         let id = identifier ?? ""
@@ -83,6 +120,7 @@ final class TorrentEngine: @unchecked Sendable {
     func save() async throws { _ = try await request { tf_save($0) } }
     func shutdown() async {
         await withCheckedContinuation { continuation in queue.async { [self] in
+            networkTimer?.cancel(); networkTimer = nil
             if let handle { tf_destroy(handle); self.handle = nil }; continuation.resume()
         } }
     }

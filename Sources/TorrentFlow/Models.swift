@@ -49,14 +49,24 @@ struct Transfer: Decodable, Identifiable, Sendable, Equatable {
     let trackers: [String]
     var dnsFailedTrackers: [String]? = nil
     var dhtAvailable: Bool? = nil
+    var routeFailedTrackers: [String]? = nil
+    var networkPaused: Bool? = nil
+    var hasTrackerRouteWarning: Bool {
+        phase == "downloading" && networkPaused != true && downloadRate == 0 && peers == 0 &&
+            !(routeFailedTrackers?.isEmpty ?? true)
+    }
     var hasTrackerDNSWarning: Bool {
-        phase == "downloading" && downloadRate == 0 && peers == 0 && !(dnsFailedTrackers?.isEmpty ?? true)
+        phase == "downloading" && networkPaused != true && downloadRate == 0 && peers == 0 && !(dnsFailedTrackers?.isEmpty ?? true)
     }
     var displayName: String { draft && !hasMetadata && name == "Magnet · получение метаданных" ? L10n.text(name) : name }
     var progress: Double { wanted > 0 ? min(1, Double(done) / Double(wanted)) : 0 }
     var paused: Bool { phase == "paused" }
     var complete: Bool { wanted > 0 && done >= wanted }
     var status: String {
+        if networkPaused == true && !paused && phase != "error" { return L10n.text("Ожидание сетевого интерфейса") }
+        return phaseStatus
+    }
+    private var phaseStatus: String {
         switch phase {
         case "metadata": L10n.text("Получение списка файлов…")
         case "ready": L10n.text("Готово к добавлению")
@@ -66,6 +76,7 @@ struct Transfer: Decodable, Identifiable, Sendable, Equatable {
         case "error": L10n.message(error)
         default:
             hasTrackerDNSWarning ? L10n.text("Ошибка DNS у трекеров")
+                : hasTrackerRouteWarning ? L10n.text("Ошибка маршрута у трекеров")
                 : downloadRate > 0 ? L10n.text("Загружается") : L10n.text("Поиск пиров…")
         }
     }
@@ -84,6 +95,44 @@ struct EngineResponse: Decodable, Sendable {
     let items: [Transfer]?
     let peers: [PeerDetail]?
     let logs: [LogEntry]?
+    let network: NetworkStatus?
+    let inventory: InterfaceInventory?
+}
+struct InterfaceCandidate: Decodable, Identifiable, Equatable, Sendable {
+    let name: String
+    let signature: String
+    let addresses: [String]
+    var id: String { name }
+}
+struct InterfaceInventory: Decodable, Equatable, Sendable {
+    let available: Bool
+    let interfaces: [InterfaceCandidate]
+    static let unknown = Self(available: false, interfaces: [])
+}
+struct InterfaceProfile: Codable, Equatable, Sendable {
+    var enabled = false
+    var name = ""
+    var signature = ""
+    var route: Self { enabled ? self : Self() }
+}
+struct NetworkStatus: Decodable, Equatable, Sendable {
+    let state: String
+    let interfaceName: String
+    let blocked: Bool
+    static let starting = Self(state: "starting", interfaceName: "", blocked: false)
+    var label: String {
+        switch state {
+        case "automatic": L10n.text("Маршрут macOS")
+        case "proxy": L10n.text("SOCKS5")
+        case "bound": L10n.format("Выбран интерфейс %@", interfaceName)
+        case "missing": L10n.text("Интерфейс отключён")
+        case "changed": L10n.text("Адрес интерфейса изменился")
+        case "unavailable": L10n.text("Интерфейсы не удалось проверить")
+        case "unconfirmed": L10n.text("Интерфейс не подтверждён")
+        case "conflict": L10n.text("Конфликт сетевых настроек")
+        default: L10n.text("Проверка сетевого режима…")
+        }
+    }
 }
 struct PeerDetail: Decodable, Identifiable, Sendable, Equatable {
     let id: String
@@ -121,11 +170,11 @@ enum TransferFilter: String, CaseIterable, Identifiable {
     func matches(_ t: Transfer) -> Bool {
         switch self {
         case .all: true
-        case .active: t.downloadRate > 0 || t.uploadRate > 0 || t.phase == "checking"
+        case .active: t.networkPaused != true && (t.downloadRate > 0 || t.uploadRate > 0 || t.phase == "checking")
         case .downloading: t.phase == "downloading" || t.phase == "metadata" || t.phase == "checking"
         case .seeding: t.phase == "seeding"
         case .paused: t.paused
-        case .error: !t.error.isEmpty || t.hasTrackerDNSWarning
+        case .error: !t.error.isEmpty || t.hasTrackerDNSWarning || t.hasTrackerRouteWarning
         }
     }
 }
@@ -176,6 +225,7 @@ struct Preferences: Codable, Equatable, Sendable {
     var ratioLimit = 0.0
     var connections = 400
     var socks5Proxy = SOCKS5Proxy()
+    var interfaceProfile = InterfaceProfile()
     var dht = true
     var lsd = true
     var portMapping = true
@@ -187,7 +237,7 @@ struct Preferences: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case downloadPath, startImmediately, appearance, language, filterFont, confirmRemove
         case downLimit, upLimit, alternate, altDown, altUp, ratioLimit, connections
-        case dht, lsd, portMapping, port, requireEncryption, preventSleepWhileDownloading, socks5Proxy
+        case dht, lsd, portMapping, port, requireEncryption, preventSleepWhileDownloading, socks5Proxy, interfaceProfile
     }
     // New settings must not reset existing preferences.v1 records when their key is absent.
     init(from decoder: Decoder) throws {
@@ -209,6 +259,10 @@ struct Preferences: Codable, Equatable, Sendable {
         if c.contains(.socks5Proxy) {
             // A corrupted saved proxy record must not silently switch to a direct session.
             socks5Proxy = (try? c.decode(SOCKS5Proxy.self, forKey: .socks5Proxy)) ?? SOCKS5Proxy(enabled: true)
+        }
+        if c.contains(.interfaceProfile) {
+            // Corrupt selected-interface data must never silently start in automatic mode.
+            interfaceProfile = (try? c.decode(InterfaceProfile.self, forKey: .interfaceProfile)) ?? InterfaceProfile(enabled: true)
         }
         dht = try c.decodeIfPresent(Bool.self, forKey: .dht) ?? dht
         lsd = try c.decodeIfPresent(Bool.self, forKey: .lsd) ?? lsd

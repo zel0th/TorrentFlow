@@ -47,7 +47,7 @@ struct SettingsView: View {
             Toggle(L10n.text("Подтверждать удаление загрузки из списка"), isOn: $store.preferences.confirmRemove)
             Text(L10n.text("Liquid Glass следует системным настройкам прозрачности и контрастности.")).font(.callout).foregroundStyle(.secondary)
             Spacer()
-            HStack { Text("TorrentFlow \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.3")"); Spacer(); Text("libtorrent \(TorrentEngine.version)") }.font(.caption).foregroundStyle(.secondary)
+            HStack { Text("TorrentFlow \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.5")"); Spacer(); Text("libtorrent \(TorrentEngine.version)") }.font(.caption).foregroundStyle(.secondary)
         }.padding(18)
     }
     private var downloads: some View {
@@ -108,12 +108,71 @@ struct SettingsView: View {
                 }
                 VStack(alignment: .leading, spacing: 9) {
                     Toggle(L10n.text("Автоматическая переадресация порта · UPnP / NAT-PMP"), isOn: $store.preferences.portMapping)
-                    HStack(spacing: 35) { Toggle(L10n.text("Поиск пиров через DHT"), isOn: $store.preferences.dht); Toggle(L10n.text("Локальные пиры · LSD"), isOn: $store.preferences.lsd) }
-                }.disabled(store.engine.startupProxy.enabled)
+                        .disabled(store.engine.startupProxy.enabled || store.engine.startupInterface.enabled)
+                    HStack(spacing: 35) {
+                        Toggle(L10n.text("Поиск пиров через DHT"), isOn: $store.preferences.dht)
+                            .disabled(store.engine.startupProxy.enabled || store.networkStatus.blocked)
+                        Toggle(L10n.text("Локальные пиры · LSD"), isOn: $store.preferences.lsd)
+                            .disabled(store.engine.startupProxy.enabled || store.engine.startupInterface.enabled)
+                    }
+                }
                 Toggle(L10n.text("Требовать шифрование соединений с пирами"), isOn: $store.preferences.requireEncryption)
                 Text(L10n.text("По умолчанию шифрование предпочтительно. Требование шифрования может уменьшить число доступных пиров. Обмен пирами PEX включён.")).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                interfaceSettings
                 socks5Settings
             }.padding(18)
+            .task { await store.refreshInterfaces() }
+        }
+    }
+    private var interfaceSettings: some View {
+        let saved = store.preferences.interfaceProfile
+        let active = store.engine.startupInterface
+        return GroupBox(L10n.text("Профиль сетевого интерфейса")) {
+            VStack(alignment: .leading, spacing: 10) {
+                Label(store.networkStatus.label, systemImage: store.networkStatus.blocked ? "exclamationmark.shield" : "network")
+                    .foregroundStyle(store.networkStatus.blocked ? Color.orange : Color.primary)
+                HStack {
+                    Picker(L10n.text("Использовать интерфейс"), selection: Binding(
+                        get: { saved.enabled ? saved.name : "" },
+                        set: { store.confirmInterface($0) }
+                    )) {
+                        Text(L10n.text("Автоматически (маршрут macOS)")).tag("")
+                        if saved.enabled && !saved.name.isEmpty &&
+                            !store.interfaceInventory.interfaces.contains(where: { $0.name == saved.name }) {
+                            Text(L10n.format("%@ (не обнаружен)", saved.name)).tag(saved.name)
+                        }
+                        ForEach(store.interfaceInventory.interfaces) { adapter in
+                            Text(adapter.name + " · " + adapter.addresses.joined(separator: ", ")).tag(adapter.name)
+                        }
+                    }.labelsHidden()
+                    Button { Task { await store.refreshInterfaces() } } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }.help(L10n.text("Обновить список интерфейсов"))
+                }
+                if !store.interfaceInventory.available {
+                    Text(L10n.text("Интерфейсы не удалось проверить")).font(.caption).foregroundStyle(.secondary)
+                }
+                if saved.enabled {
+                    HStack {
+                        Button(L10n.text("Подтвердить текущий адрес интерфейса")) {
+                            let name = saved.name
+                            Task {
+                                await store.refreshInterfaces()
+                                store.confirmInterface(name)
+                            }
+                        }.disabled(!store.interfaceInventory.interfaces.contains(where: { $0.name == saved.name }))
+                        Button(L10n.text("Сбросить профиль")) { store.confirmInterface("") }
+                    }
+                }
+                if saved.route != active || (store.networkStatus.blocked && saved.enabled) {
+                    Text(L10n.text("Проверьте выбранный интерфейс и перезапустите TorrentFlow."))
+                        .font(.callout).foregroundStyle(Color.orange)
+                }
+                Text(L10n.text("Выбирайте интерфейс своего VPN вручную. При отключении или смене его адреса весь сеанс ставится на паузу до перезапуска. SOCKS5, локальный поиск пиров и переадресация портов несовместимы с этим режимом."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(L10n.text("Название адаптера не подтверждает VPN. Привязка libtorrent не гарантирует маршрут всех подключений и DNS. Это не системный kill switch."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
     private var socks5Settings: some View {
@@ -122,6 +181,7 @@ struct SettingsView: View {
         return GroupBox(L10n.text("Прокси TorrentFlow")) {
             VStack(alignment: .leading, spacing: 8) {
                 Toggle(L10n.text("Использовать SOCKS5"), isOn: $store.preferences.socks5Proxy.enabled)
+                    .disabled(store.preferences.interfaceProfile.enabled)
                 if saved.enabled {
                     HStack {
                         TextField(L10n.text("Хост прокси"), text: $store.preferences.socks5Proxy.host)

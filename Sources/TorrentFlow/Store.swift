@@ -27,6 +27,8 @@ import UniformTypeIdentifiers
     @Published var removeID: String?
     @Published private(set) var chooseRemovalMode = false
     @Published var removeFiles = false
+    @Published private(set) var networkStatus: NetworkStatus = .starting
+    @Published private(set) var interfaceInventory: InterfaceInventory = .unknown
     @Published var preferences: Preferences {
         didSet {
             if oldValue.language != preferences.language { L10n.configure(preferences.language) }
@@ -35,6 +37,7 @@ import UniformTypeIdentifiers
             var previous = oldValue
             previous.language = preferences.language
             previous.socks5Proxy = preferences.socks5Proxy // Startup-only; edits do not reconfigure the current session.
+            previous.interfaceProfile = preferences.interfaceProfile
             guard previous != preferences else { return }
             configTask?.cancel()
             configTask = Task { [weak self] in
@@ -71,12 +74,19 @@ import UniformTypeIdentifiers
         let root: URL
         if let custom = ProcessInfo.processInfo.environment["TORRENTFLOW_STATE_ROOT"] { root = URL(fileURLWithPath: custom) }
         else { root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.appendingPathComponent("TorrentFlow", isDirectory: true) }
-        engine = TorrentEngine(root: root, proxy: restoredPreferences.socks5Proxy)
+        engine = TorrentEngine(root: root, proxy: restoredPreferences.socks5Proxy,
+                               interface: restoredPreferences.interfaceProfile, port: restoredPreferences.port)
+        if restoredPreferences.interfaceProfile.enabled {
+            networkStatus = NetworkStatus(state: restoredPreferences.socks5Proxy.enabled ? "conflict" : "starting",
+                                          interfaceName: restoredPreferences.interfaceProfile.name, blocked: true)
+        }
         pollTask = Task { [weak self] in
             guard let self else { return }
             do { try await engine.configure(preferences) } catch {
                 self.error = error.localizedDescription
-                if engine.startupProxy.enabled && !engine.startupProxy.isUsable { return }
+                if engine.startupProxy.enabled && (!engine.startupProxy.isUsable || engine.startupInterface.enabled) { return }
+                // Invalid startup port or engine initialization must not trigger repeating error alerts.
+                if engine.startupInterface.enabled { return }
             }
             var lastSave = Date()
             while !Task.isCancelled {
@@ -132,7 +142,9 @@ import UniformTypeIdentifiers
             refreshRequested = false
             let requestedID = selectedID
             do {
-                let updated = try await engine.summary(selectedID: requestedID)
+                let response = try await engine.summary(selectedID: requestedID)
+                let updated = response.items ?? []
+                if let network = response.network, network != networkStatus { networkStatus = network }
                 if updated != transfers { transfers = updated }
                 reconcileSelection()
                 updateSleepPrevention()
@@ -152,6 +164,23 @@ import UniformTypeIdentifiers
             if tab == 3 && newPeers != peers { peers = newPeers }
             if tab == 4 && newLogs != logs { logs = newLogs }
         } catch { self.error = error.localizedDescription }
+    }
+    func refreshInterfaces() async {
+        do {
+            let next = try await engine.interfaceInventory()
+            if next != interfaceInventory { interfaceInventory = next }
+        } catch { interfaceInventory = .unknown }
+    }
+    func confirmInterface(_ name: String) {
+        if name.isEmpty {
+            preferences.interfaceProfile = InterfaceProfile()
+        } else if let adapter = interfaceInventory.interfaces.first(where: { $0.name == name }) {
+            // Confirmation records the exact address inventory as well as the name.
+            var next = preferences
+            next.socks5Proxy.enabled = false
+            next.interfaceProfile = InterfaceProfile(enabled: true, name: adapter.name, signature: adapter.signature)
+            preferences = next
+        }
     }
     func clearLogs() {
         let id = selectedID

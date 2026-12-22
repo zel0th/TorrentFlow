@@ -158,6 +158,28 @@ int main(int argc,char **argv) { @autoreleasepool { try {
     {std::ofstream out(v2path,std::ios::binary);out.write(v2bytes.data(),v2bytes.size());}
     NSString *v2id=success(tf_stage(e,v2path.c_str()))[@"id"]; check([item(e,v2id)[@"files"] count]==3,"v2-only torrents supported");
     success(tf_command(e,v2id.UTF8String,"cancel")); tf_destroy(e);
+    // Absent adapter fixture: no real VPN/network changes and no public trackers.
+    auto blockedState=(p::path(root)/"blocked-state").string(), blockedDrafts=(p::path(root)/"blocked-drafts").string();
+    TFEngine blocked=tf_create_with_interface(blockedState.c_str(),blockedDrafts.c_str(),"", "", 54987);
+    check(blocked!=nullptr,"unconfirmed selected interface starts a blocked session, not an automatic route");
+    auto network=success(tf_snapshot(blocked))[@"network"];
+    check([network[@"blocked"] boolValue] && [network[@"state"] isEqual:@"unconfirmed"],"blocked route exposed before restoring or adding transfers");
+    auto blockedID=success(tf_stage(blocked,torrent.c_str()))[@"id"];
+    auto blockedDest=(p::path(root)/"blocked-destination").string();
+    int blockedPriorities[]={4,4,4};
+    success(tf_commit(blocked,[blockedID UTF8String],blockedDest.c_str(),blockedPriorities,3,1));
+    success(tf_configure(blocked,"{\"dht\":true,\"lsd\":true,\"portMapping\":true,\"port\":54987,\"connections\":80}"));
+    success(tf_command(blocked,[blockedID UTF8String],"resume"));
+    auto blockedItem=item(blocked,blockedID);
+    check([success(tf_snapshot(blocked))[@"network"][@"blocked"] boolValue],"settings and resume command cannot clear the session guard");
+    check([blockedItem[@"networkPaused"] boolValue] && [blockedItem[@"downloadRate"] longLongValue]==0,"network-pause is reported separately from per-transfer pause");
+    success(tf_command(blocked,[blockedID UTF8String],"pause"));
+    check([item(blocked,blockedID)[@"phase"] isEqual:@"paused"],"manual pause remains independently visible");
+    success(tf_save(blocked)); tf_destroy(blocked);
+    blocked=tf_create_with_interface(blockedState.c_str(),blockedDrafts.c_str(),"", "", 54987);
+    check(blocked!=nullptr && [success(tf_snapshot(blocked))[@"network"][@"blocked"] boolValue],"blocked startup remains blocked with restored torrents");
+    check([item(blocked,blockedID)[@"phase"] isEqual:@"paused"],"manual pause survives blocked restart");
+    tf_destroy(blocked);
     std::cout << "ALL " << checks << " CHECKS PASSED; libtorrent " << tf_version() << std::endl;
     return 0;
 } catch(std::exception const& ex) { std::cerr << "FAIL " << ex.what() << std::endl; return 1; } } }

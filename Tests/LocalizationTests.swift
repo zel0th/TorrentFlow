@@ -117,6 +117,17 @@ final class LocalizationChangeFlag: @unchecked Sendable {
         withProxy.socks5Proxy = proxy
         let proxyRoundTrip = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(withProxy))
         check(proxyRoundTrip.socks5Proxy == proxy, "proxy settings survive a restart")
+        check(!old.interfaceProfile.enabled, "old settings keep automatic interface mode")
+        var selectedInterface = old
+        selectedInterface.interfaceProfile = InterfaceProfile(enabled: true, name: "utun77", signature: "11|192.0.2.11|2001:db8::1")
+        let decodedProfile = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(selectedInterface))
+        check(decodedProfile == selectedInterface, "selected IPv4/IPv6 adapter signature persists across restart")
+        let malformedInterface = try JSONDecoder().decode(Preferences.self, from: Data(#"{"interfaceProfile":{"enabled":true,"name":"utun9","signature":7}}"#.utf8))
+        check(malformedInterface.interfaceProfile.enabled && malformedInterface.interfaceProfile.signature.isEmpty, "damaged selected-interface data does not become automatic mode")
+        let blockedSnapshot = try JSONDecoder().decode(Transfer.self, from: Data(stalledSnapshot.replacingOccurrences(of: #""dhtAvailable":true"#, with: #""dhtAvailable":false,"networkPaused":true"#).utf8))
+        check(blockedSnapshot.status == "Waiting for network interface" && !TransferFilter.active.matches(blockedSnapshot) && !blockedSnapshot.hasTrackerDNSWarning, "interface-pause takes precedence over stale DNS failure")
+        let routeSnapshot = try JSONDecoder().decode(Transfer.self, from: Data(stalledSnapshot.replacingOccurrences(of: #""dnsFailedTrackers":["http://tracker.invalid/announce"]"#, with: #""dnsFailedTrackers":[],"routeFailedTrackers":["http://tracker.invalid/announce"]"#).utf8))
+        check(routeSnapshot.hasTrackerRouteWarning && routeSnapshot.status == "Tracker route error", "tracker route error is distinct from DNS")
         let invalid = try JSONDecoder().decode(Preferences.self, from: Data(#"{"language":"unsupported","upLimit":99}"#.utf8))
         check(invalid.language == "system" && invalid.upLimit == 99, "unsupported persisted language retains other settings")
         print("ALL \(checks) LOCALIZATION CHECKS PASSED")

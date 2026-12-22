@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #include "TorrentBridge.h"
+#include "NetworkInventory.hpp"
 #include <libtorrent/session.hpp>
 #include <libtorrent/session_params.hpp>
 #include <libtorrent/torrent_handle.hpp>
@@ -48,12 +49,17 @@ static bool isTrackerDNSError(lt::error_code const& error) {
         || error == boost::asio::error::no_recovery;
 }
 
-static bool trackerHasDNSFailure(lt::announce_entry const& tracker) {
+static bool isTrackerRouteError(lt::error_code const& error) {
+    return error == boost::asio::error::host_unreachable
+        || error == boost::asio::error::network_unreachable
+        || error == boost::asio::error::network_down;
+}
+static bool trackerHasFailure(lt::announce_entry const& tracker, bool (*predicate)(lt::error_code const&)) {
     bool failed = false;
     for (auto const& endpoint : tracker.endpoints) {
         for (auto const& hash : endpoint.info_hashes) {
             if (hash.start_sent && !hash.last_error) return false;
-            failed |= isTrackerDNSError(hash.last_error);
+            failed |= predicate(hash.last_error);
         }
     }
     return failed;
@@ -78,6 +84,40 @@ struct Engine {
     std::string state, staging;
     double ratioLimit = 0;
     const bool usesSOCKS5;
+    tfnet::Guard route;
+    std::chrono::steady_clock::time_point lastRouteCheck{};
+    void restrictNetwork(lt::settings_pack& cfg, int port) {
+        if (!route.selected) return;
+        cfg.set_str(lt::settings_pack::outgoing_interfaces, route.outgoing());
+        cfg.set_str(lt::settings_pack::listen_interfaces, route.listen(port));
+        // Keep local discovery and router mappings off for a chosen interface.
+        cfg.set_bool(lt::settings_pack::enable_lsd, false);
+        cfg.set_bool(lt::settings_pack::enable_upnp, false);
+        cfg.set_bool(lt::settings_pack::enable_natpmp, false);
+        if (route.blocked()) {
+            cfg.set_bool(lt::settings_pack::enable_dht, false);
+            cfg.set_bool(lt::settings_pack::enable_incoming_tcp, false);
+            cfg.set_bool(lt::settings_pack::enable_outgoing_tcp, false);
+            cfg.set_bool(lt::settings_pack::enable_incoming_utp, false);
+            cfg.set_bool(lt::settings_pack::enable_outgoing_utp, false);
+        }
+    }
+    void checkRoute() {
+        if (!route.selected || route.blocked()) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastRouteCheck < std::chrono::milliseconds(250)) return;
+        lastRouteCheck = now;
+        route.observe(tfnet::inventory());
+        if (route.blocked()) {
+            // A session pause does not change manually paused torrent flags.
+            // Close listen sockets and disable outgoing connections/discovery as well.
+            session->pause();
+            lt::settings_pack blocked;
+            restrictNetwork(blocked, 51413);
+            session->apply_settings(blocked);
+            log("warning", "Сетевой интерфейс изменился или отключён. Сеанс приостановлен.");
+        }
+    }
     std::deque<LogRecord> logs;
     std::uint64_t nextLogID = 1;
     std::size_t logBytes = 0;
@@ -106,6 +146,7 @@ struct Engine {
         }
     }
     std::vector<lt::alert*> drain() {
+        checkRoute();
         std::vector<lt::alert*> alerts; session->pop_alerts(&alerts);
         for(auto const* a:alerts) {
             if(a->type()==lt::cache_flushed_alert::alert_type || a->type()==lt::file_prio_alert::alert_type) continue;
@@ -140,12 +181,18 @@ struct Engine {
         }
         throw std::runtime_error("Превышено время ожидания: "+operation);
     }
-    Engine(std::string s, std::string d, std::string const& proxyHost = {}, int proxyPort = 0)
-        : state(s), staging(d), usesSOCKS5(!proxyHost.empty()) {
+    Engine(std::string s, std::string d, std::string const& proxyHost = {}, int proxyPort = 0,
+           tfnet::Guard selectedRoute = {}, int interfacePort = 51413)
+        : state(s), staging(d), usesSOCKS5(!proxyHost.empty()), route(std::move(selectedRoute)) {
+        if (usesSOCKS5 && route.selected) throw std::runtime_error("Нельзя объединить SOCKS5 и привязку к интерфейсу.");
+        if (route.selected) {
+            route.observe(tfnet::inventory());
+            lastRouteCheck = std::chrono::steady_clock::now();
+        }
         path::create_directories(state);
         path::create_directories(staging);
         lt::settings_pack cfg;
-        cfg.set_str(lt::settings_pack::user_agent, std::string("TorrentFlow/0.2.4 libtorrent/") + LIBTORRENT_VERSION);
+        cfg.set_str(lt::settings_pack::user_agent, std::string("TorrentFlow/0.2.5 libtorrent/") + LIBTORRENT_VERSION);
         cfg.set_int(lt::settings_pack::alert_mask, lt::alert_category::error | lt::alert_category::status | lt::alert_category::storage | lt::alert_category::tracker | lt::alert_category::port_mapping | lt::alert_category::performance_warning);
         cfg.set_int(lt::settings_pack::alert_queue_size, 1000);
         cfg.set_int(lt::settings_pack::connections_limit, 400);
@@ -176,6 +223,8 @@ struct Engine {
             cfg.set_bool(lt::settings_pack::enable_incoming_utp, false);
             cfg.set_bool(lt::settings_pack::enable_outgoing_utp, false);
         }
+        // Constrain networking before creating the session and before restoring any torrent.
+        restrictNetwork(cfg, interfacePort);
         lt::session_params initial(cfg);
         auto cache=path::path(state)/"dht.session";
         try {
@@ -189,6 +238,10 @@ struct Engine {
             }
         } catch(std::exception const& ex) { log("warning",std::string("Кэш DHT не прочитан; используется обычный запуск: ")+ex.what()); }
         session = std::make_unique<lt::session>(std::move(initial));
+        if (route.blocked()) {
+            session->pause();
+            log("warning", "Сетевой интерфейс не подтверждён. Сеанс приостановлен.");
+        }
         log("info",std::string("TorrentFlow: движок libtorrent ")+LIBTORRENT_VERSION+" запущен");
 #if __has_include("GeoIP.hpp")
         std::string geoPath;
@@ -253,7 +306,25 @@ struct Engine {
         }
     }
 };
-static Engine& engine(TFEngine e) { if (!e) throw std::runtime_error("Движок недоступен"); return *static_cast<Engine*>(e); }
+static Engine& engine(TFEngine e) {
+    if (!e) throw std::runtime_error("Движок недоступен");
+    auto& result = *static_cast<Engine*>(e);
+    result.checkRoute();
+    return result;
+}
+static NSDictionary* inventoryJSON(tfnet::Inventory const& inventory) {
+    NSMutableArray* adapters = [NSMutableArray array];
+    for (auto const& adapter : inventory.interfaces) {
+        NSMutableArray* addresses = [NSMutableArray array];
+        for (auto const& address : adapter.addresses) [addresses addObject:ns(address)];
+        [adapters addObject:@{@"name":ns(adapter.name), @"signature":ns(adapter.signature()), @"addresses":addresses}];
+    }
+    return @{@"available":@(inventory.available), @"interfaces":adapters};
+}
+static NSDictionary* routeJSON(Engine& e) {
+    std::string status = e.usesSOCKS5 ? "proxy" : tfnet::statusName(e.route.status);
+    return @{@"state":ns(status), @"interfaceName":ns(e.route.name), @"blocked":@(e.route.blocked())};
+}
 static char *loggedFailure(TFEngine opaque,std::string const& message,std::string const& id={}) {
     if(opaque) static_cast<Engine*>(opaque)->log("error",message,id);
     return failure(message);
@@ -365,6 +436,22 @@ TFEngine tf_create_with_proxy(const char *state, const char *staging, const char
     if (!host || !*host || port < 1 || port > 65535) return nullptr;
     try { return new Engine(state, staging, host, port); } catch (...) { return nullptr; }
 }
+TFEngine tf_create_with_interface(const char *state, const char *staging, const char *name, const char *signature, int port) {
+    if (port < 1024 || port > 65535) return nullptr;
+    try {
+        tfnet::Guard guard;
+        guard.selected = true; guard.name = name ? name : ""; guard.signature = signature ? signature : "";
+        return new Engine(state, staging, {}, 0, std::move(guard), port);
+    } catch (...) { return nullptr; }
+}
+char *tf_network_interfaces(void) {
+    @autoreleasepool { try { return json(@{@"ok":@YES, @"inventory":inventoryJSON(tfnet::inventory())}); }
+    catch (std::exception const& ex) { return failure(ex.what()); } }
+}
+void tf_poll_network(TFEngine opaque) {
+    if (!opaque) return;
+    @autoreleasepool { try { engine(opaque); } catch (...) {} }
+}
 void tf_destroy(TFEngine opaque) { if(!opaque)return; auto e=static_cast<Engine*>(opaque); try{e->save();}catch(...){} delete e; }
 const char *tf_version(void) { return LIBTORRENT_VERSION; }
 void tf_free(char *s) { free(s); }
@@ -400,9 +487,11 @@ char *tf_stage(TFEngine opaque, const char *source) {
             if(ec) return loggedFailure(opaque,ec.message());
             // Begin both supplied-tracker and DHT discovery immediately. The flags
             // above still prohibit payload requests until the user's confirmation.
-            item.handle.force_reannounce(0,lt::torrent_handle::high_priority);
-            item.handle.force_dht_announce();
-            item.handle.force_lsd_announce();
+            if (!e.route.blocked()) {
+                item.handle.force_reannounce(0,lt::torrent_handle::high_priority);
+                item.handle.force_dht_announce();
+                item.handle.force_lsd_announce();
+            }
         }
         auto id=item.id; e.entries.emplace(id,std::move(item)); e.log("info",src.rfind("magnet:?",0)==0?"Magnet открыт: получение метаданных без загрузки содержимого":"Торрент открыт: ожидание выбора файлов",id);
         return json(@{@"ok":@YES,@"id":ns(id)});
@@ -453,10 +542,12 @@ char *tf_snapshot_scoped(TFEngine opaque, const char *selected) {
             }
             NSMutableArray *trackers=[NSMutableArray array];
             NSMutableArray *dnsFailedTrackers=[NSMutableArray array];
-            std::set<std::string> seenDNS;
+            NSMutableArray *routeFailedTrackers=[NSMutableArray array];
+            std::set<std::string> seenDNS, seenRoute;
             if(h.is_valid()) for(auto const& t:h.trackers()) {
                 [trackers addObject:ns(t.url)];
-                if(trackerHasDNSFailure(t) && seenDNS.insert(t.url).second) [dnsFailedTrackers addObject:ns(t.url)];
+                if(trackerHasFailure(t, isTrackerDNSError) && seenDNS.insert(t.url).second) [dnsFailedTrackers addObject:ns(t.url)];
+                if(trackerHasFailure(t, isTrackerRouteError) && seenRoute.insert(t.url).second) [routeFailedTrackers addObject:ns(t.url)];
             }
             else for(auto const& t:item.params.trackers) [trackers addObject:ns(t)];
             bool const dhtAvailable=dnsFailedTrackers.count>0 && h.is_valid()
@@ -465,9 +556,9 @@ char *tf_snapshot_scoped(TFEngine opaque, const char *selected) {
             // Discovery precedes the handshake. Keep the inspector's connected
             // peer count separate from the addresses known to this draft.
             bool const hasKnownPeers = item.draft && !ti && (s.list_peers > 0 || s.num_peers > 0);
-            [items addObject:@{@"id":ns(id),@"draft":@(item.draft),@"name":ns(name),@"phase":ns(phase),@"hasMetadata":@(ti!=nullptr),@"hasKnownPeers":@(hasKnownPeers),@"size":@(ti?ti->total_size():0),@"wanted":@(s.total_wanted),@"done":@(s.total_wanted_done),@"downloadRate":@(s.download_payload_rate),@"uploadRate":@(s.upload_payload_rate),@"downloaded":@(s.all_time_download),@"uploaded":@(s.all_time_upload),@"peers":@(s.num_peers),@"seeds":@(s.num_seeds),@"ratio":@(ratio),@"destination":ns(s.save_path),@"error":ns(s.errc?s.errc.message():""),@"hash":ns(hashOf(h.is_valid()?h.info_hashes():item.params.ti->info_hashes())),@"files":files,@"trackers":trackers,@"dnsFailedTrackers":dnsFailedTrackers,@"dhtAvailable":@(dhtAvailable)}];
+            [items addObject:@{@"id":ns(id),@"draft":@(item.draft),@"name":ns(name),@"phase":ns(phase),@"hasMetadata":@(ti!=nullptr),@"hasKnownPeers":@(hasKnownPeers),@"size":@(ti?ti->total_size():0),@"wanted":@(s.total_wanted),@"done":@(s.total_wanted_done),@"downloadRate":@(e.route.blocked()?0:s.download_payload_rate),@"uploadRate":@(e.route.blocked()?0:s.upload_payload_rate),@"downloaded":@(s.all_time_download),@"uploaded":@(s.all_time_upload),@"peers":@(s.num_peers),@"seeds":@(s.num_seeds),@"ratio":@(ratio),@"destination":ns(s.save_path),@"error":ns(s.errc?s.errc.message():""),@"hash":ns(hashOf(h.is_valid()?h.info_hashes():item.params.ti->info_hashes())),@"files":files,@"trackers":trackers,@"dnsFailedTrackers":dnsFailedTrackers,@"routeFailedTrackers":routeFailedTrackers,@"networkPaused":@(e.route.blocked() && !paused && (h.is_valid())),@"dhtAvailable":@(dhtAvailable)}];
         }
-        return json(@{@"ok":@YES,@"items":items});
+        return json(@{@"ok":@YES,@"items":items,@"network":routeJSON(e)});
     } catch(std::exception const& ex) { return loggedFailure(opaque,ex.what()); } }
 }
 char *tf_snapshot(TFEngine opaque) { return tf_snapshot_scoped(opaque,nullptr); }
@@ -626,7 +717,7 @@ char *tf_add_trackers(TFEngine opaque,const char *identifier,const char *jsonURL
         for(auto const& url:requested) {if(existing.insert(url).second)additions.push_back(url);else ++duplicates;}
         for(auto const& url:additions) {
             item.params.trackers.push_back(url);item.params.tracker_tiers.push_back(0);
-            if(item.handle.is_valid()) {item.handle.add_tracker(lt::announce_entry(url));item.handle.force_reannounce(0,url,lt::torrent_handle::high_priority);}
+            if(item.handle.is_valid()) {item.handle.add_tracker(lt::announce_entry(url));if (!e.route.blocked()) item.handle.force_reannounce(0,url,lt::torrent_handle::high_priority);}
         }
         if(!additions.empty()) {
             e.log("info","Добавлено трекеров: "+std::to_string(additions.size())+"; запрос пиров отправлен",item.id);
@@ -681,7 +772,8 @@ char *tf_configure(TFEngine opaque,const char *input) {
         p.set_bool(lt::settings_pack::enable_upnp,!e.usesSOCKS5 && [d[@"portMapping"] boolValue]);
         p.set_bool(lt::settings_pack::enable_natpmp,!e.usesSOCKS5 && [d[@"portMapping"] boolValue]);
         int port=[d[@"port"] intValue]; if(port<1024 || port>65535) return loggedFailure(opaque,"Порт должен быть от 1024 до 65535");
-        p.set_str(lt::settings_pack::listen_interfaces,"0.0.0.0:"+std::to_string(port)+",[::]:"+std::to_string(port));
+        p.set_str(lt::settings_pack::listen_interfaces, "0.0.0.0:"+std::to_string(port)+",[::]:"+std::to_string(port));
+        e.restrictNetwork(p, port);
         int encryption=[d[@"requireEncryption"] boolValue]?lt::settings_pack::pe_forced:lt::settings_pack::pe_enabled;
         p.set_int(lt::settings_pack::out_enc_policy,encryption); p.set_int(lt::settings_pack::in_enc_policy,encryption);
         e.ratioLimit=[d[@"ratioLimit"] doubleValue]; e.session->apply_settings(p); return ok();

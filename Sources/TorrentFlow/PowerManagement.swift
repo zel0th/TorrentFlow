@@ -37,7 +37,7 @@ final class SleepPreventionController {
     var isPreventingSleep: Bool { lock.withLock { assertionID != nil } }
 
     static func isActiveDownload(_ transfer: Transfer) -> Bool {
-        guard !transfer.draft, transfer.hasMetadata, transfer.error.isEmpty, !transfer.complete else { return false }
+        guard !transfer.draft, transfer.hasMetadata, transfer.error.isEmpty, !transfer.complete, transfer.networkPaused != true else { return false }
         // A temporary zero rate (searching for peers / network stall) does not finish a download.
         // Unconfirmed magnet discovery and finished seeding never acquire an assertion.
         return transfer.phase == "downloading" || transfer.phase == "checking"

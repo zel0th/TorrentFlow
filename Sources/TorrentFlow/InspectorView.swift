@@ -181,11 +181,18 @@ private struct InspectorTrackers: View {
                 .padding(.horizontal, 18)
                 .padding(.vertical, 7)
             }
+            if !(transfer.routeFailedTrackers?.isEmpty ?? true) {
+                Label(L10n.text("Некоторые подключения к трекерам не имеют доступного сетевого маршрута. Это не доказывает блокировку провайдером."), systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18).padding(.vertical, 7)
+            }
             Table(trackers) {
                 TableColumn(L10n.text("Адрес трекера")) { tracker in Text(tracker.id).textSelection(.enabled).help(tracker.id) }
                 TableColumn(L10n.text("Статус")) { tracker in
                     if transfer.dnsFailedTrackers?.contains(tracker.id) == true {
                         Text(L10n.text("Ошибка DNS")).foregroundStyle(.orange)
+                    } else if transfer.routeFailedTrackers?.contains(tracker.id) == true {
+                        Text(L10n.text("Нет маршрута")).foregroundStyle(.orange)
                     }
                 }.width(min: 95, ideal: 115)
             }

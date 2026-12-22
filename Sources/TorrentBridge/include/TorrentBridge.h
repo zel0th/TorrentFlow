@@ -7,6 +7,13 @@ typedef void *TFEngine;
 TFEngine tf_create(const char *state_directory, const char *draft_directory);
 // Startup-only to prevent restored torrents from making a direct attempt first.
 TFEngine tf_create_with_proxy(const char *state_directory, const char *draft_directory, const char *host, int port);
+// Selected interface and its locally confirmed address signature are startup-only.
+TFEngine tf_create_with_interface(const char *state_directory, const char *draft_directory,
+                                  const char *name, const char *signature, int port);
+// Read only local adapter addresses; no network requests.
+char *tf_network_interfaces(void);
+// Run the local interface guard on the serial engine queue; no UI or network probes.
+void tf_poll_network(TFEngine engine);
 void tf_destroy(TFEngine engine);
 const char *tf_version(void);
 char *tf_stage(TFEngine engine, const char *source);

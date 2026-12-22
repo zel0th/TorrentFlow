@@ -17,6 +17,11 @@ struct MainView: View {
             } else {
                 downloadList.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            if store.networkStatus.blocked {
+                Label(L10n.format("Сеанс приостановлен: %@", store.networkStatus.label), systemImage: "exclamationmark.shield")
+                    .font(.callout).foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18).padding(.vertical, 6)
+            }
             statusBar
         }
         .background(Color(nsColor: .textBackgroundColor))
@@ -117,6 +122,10 @@ struct MainView: View {
             Label(rate(store.downloadRate), systemImage: "arrow.down").foregroundStyle(FlowStyle.accent)
             Label(rate(store.uploadRate), systemImage: "arrow.up").foregroundStyle(.green)
             Spacer(minLength: 8)
+            if store.engine.startupInterface.enabled || store.engine.startupProxy.enabled {
+                Label(store.networkStatus.label, systemImage: "network")
+                    .foregroundStyle(store.networkStatus.blocked ? Color.orange : Color.secondary).lineLimit(1)
+            }
             Text("libtorrent \(TorrentEngine.version)").foregroundStyle(.secondary)
             Button { store.preferences.alternate.toggle() } label: {
                 Label(store.preferences.alternate ? L10n.text("Тихий режим включён") : L10n.text("Тихий режим"), systemImage: "tortoise")
