@@ -7,6 +7,7 @@ struct TrackerSearchView: View {
     @Environment(\.locale) private var locale
     @StateObject private var model: TrackerSearchController
     @State private var minimumMiB: Int64 = 0
+    @State private var confirmForget = false
 
     init(store: AppStore) {
         _model = StateObject(wrappedValue: TrackerSearchController(store: store))
@@ -30,6 +31,10 @@ struct TrackerSearchView: View {
         .navigationTitle(L10n.text("Поиск RuTracker"))
         .onAppear { model.onImport = { openWindow(id: "main") } }
         .onDisappear { model.onImport = nil; model.close() }
+        .confirmationDialog(L10n.text("Выйти и очистить данные RuTracker?"), isPresented: $confirmForget, titleVisibility: .visible) {
+            Button(L10n.text("Очистить сеанс"), role: .destructive) { model.forgetSession() }
+            Button(L10n.text("Отмена"), role: .cancel) {}
+        } message: { Text(L10n.text("Удаляются только локальные данные входа в RuTracker для обоих маршрутов.")) }
         .alert(L10n.text("Добавить magnet в TorrentFlow?"), isPresented: Binding(
             get: { model.pendingMagnet != nil },
             set: { if !$0 { model.dismissMagnet() } }
@@ -47,8 +52,8 @@ struct TrackerSearchView: View {
                     .onSubmit { model.search() }
                 Button(L10n.text("Искать")) { model.search() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(model.downloading || model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                Button(L10n.text("Войти на RuTracker")) { model.login() }.disabled(model.downloading)
+                    .disabled(model.downloading || model.clearingSession || model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button(L10n.text("Войти на RuTracker")) { model.login() }.disabled(model.downloading || model.clearingSession)
                 Button { model.downloading ? model.cancelDownload() : model.cancelNavigation() } label: {
                     Label(L10n.text("Остановить запрос"), systemImage: "stop.circle")
                 }.disabled(!model.busy && !model.downloading)
@@ -58,9 +63,19 @@ struct TrackerSearchView: View {
                 )) {
                     Text(L10n.text("Прокси из расширения RuTracker")).tag(TrackerRoute.officialProxy)
                     Text(L10n.text("Маршрут macOS")).tag(TrackerRoute.systemRoute)
-                }.labelsHidden().disabled(model.downloading)
+                }.labelsHidden().disabled(model.downloading || model.clearingSession)
             }
-            Text(L10n.text("Соединение только с RuTracker. Смена маршрута закрывает вход; прокси не используется для пиров."))
+            HStack(spacing: 12) {
+                Toggle(L10n.text("Запоминать вход"), isOn: Binding(
+                    get: { model.rememberSession },
+                    set: { model.setRememberSession($0) }
+                )).disabled(model.downloading || model.clearingSession)
+                Button(L10n.text("Выйти и очистить сеанс…")) { confirmForget = true }
+                    .disabled(model.downloading || model.clearingSession)
+                if model.clearingSession { ProgressView().controlSize(.small) }
+                Spacer()
+            }
+            Text(L10n.text("Соединение только с RuTracker. У каждого маршрута свой сеанс; прокси не используется для пиров."))
                 .font(.caption).foregroundStyle(.secondary)
             Text(L10n.text("Используйте только раздачи, на загрузку которых у вас есть право."))
                 .font(.caption).foregroundStyle(.secondary)
@@ -101,20 +116,33 @@ struct TrackerSearchView: View {
                     Text(L10n.text("Введите запрос или воспользуйтесь страницей трекера ниже."))
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(model.results) { row in
-                    HStack(alignment: .center, spacing: 12) {
-                        Text(row.title).fontWeight(.medium).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                        Text(row.sizeBytes.map(bytes) ?? "—").monospacedDigit().frame(width: 95)
-                        Text(row.seeds.map { String($0) } ?? "—").monospacedDigit().frame(width: 50)
-                        Text(row.date.map { $0.formatted(date: .numeric, time: .omitted) } ?? "—").monospacedDigit().frame(width: 90)
-                        Button(L10n.text("Описание")) { model.describe(row) }.disabled(model.busy || model.downloading)
-                        if row.downloadURL != nil {
-                            Button(L10n.text("Добавить .torrent")) { model.requestTorrent(row) }.disabled(model.busy || model.downloading)
-                        }
-                    }
-                    .padding(.vertical, 3)
-                    .accessibilityElement(children: .contain)
-                }.listStyle(.inset)
+                Table(model.results, sortOrder: $model.sortOrder) {
+                    TableColumn(L10n.text("Название"), sortUsing: TrackerResultComparator(column: .title)) { row in
+                        Text(row.title).fontWeight(.medium).lineLimit(1).help(row.title)
+                    }.width(min: 200, ideal: 330)
+                    TableColumn(L10n.text("Размер"), sortUsing: TrackerResultComparator(column: .size)) { row in
+                        Text(row.sizeBytes.map(bytes) ?? "—").monospacedDigit()
+                    }.width(min: 74, ideal: 94)
+                    TableColumn(L10n.text("Сиды"), sortUsing: TrackerResultComparator(column: .seeds)) { row in
+                        Text(row.seeds.map { String($0) } ?? "—").monospacedDigit()
+                    }.width(min: 45, ideal: 60)
+                    TableColumn(L10n.text("Личи"), sortUsing: TrackerResultComparator(column: .leeches)) { row in
+                        Text(row.leeches.map { String($0) } ?? "—").monospacedDigit()
+                    }.width(min: 45, ideal: 60)
+                    TableColumn(L10n.text("Дата размещения"), sortUsing: TrackerResultComparator(column: .date)) { row in
+                        Text(row.date.map { $0.formatted(date: .numeric, time: .omitted) } ?? "—").monospacedDigit()
+                    }.width(min: 90, ideal: 120)
+                    TableColumn(L10n.text("Действия")) { row in
+                        HStack(spacing: 6) {
+                            Button { model.describe(row) } label: {
+                                Label(L10n.text("Описание"), systemImage: "info.circle").labelStyle(.iconOnly)
+                            }.help(L10n.text("Описание"))
+                            Button { model.requestTorrent(row) } label: {
+                                Label(L10n.text("Добавить .torrent"), systemImage: "plus.circle").labelStyle(.iconOnly)
+                            }.help(L10n.text("Добавить .torrent")).disabled(row.downloadURL == nil)
+                        }.buttonStyle(.borderless).disabled(model.busy || model.downloading || model.clearingSession)
+                    }.width(min: 62, ideal: 80)
+                }
             }
         }
     }
@@ -125,12 +153,17 @@ struct TrackerSearchView: View {
                 Button(L10n.text("Назад")) { model.back() }.disabled(model.busy || model.downloading || model.webView?.canGoBack != true)
                 Spacer()
                 if model.busy || model.downloading { ProgressView().controlSize(.small) }
+                // The system can offer AutoFill in its own supported field menu.
+                // This is a hint, not an app reading Apple Passwords.
                 // User-initiated fallback only; no external login/session transfer.
                 Button(L10n.text("Открыть официальный сайт в браузере")) {
                     let url = TrackerSearchPolicy.searchURL(model.query) ?? TrackerSearchPolicy.forumBase
                     NSWorkspace.shared.open(url)
                 }
             }
+            Text(L10n.text("Автозаполнение: меню поля, если доступно в macOS; иначе введите данные из приложения «Пароли» вручную."))
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             if let browser = model.webView {
                 EmbeddedTrackerPage(webView: browser).id(ObjectIdentifier(browser))
                     .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -138,7 +171,9 @@ struct TrackerSearchView: View {
                 ContentUnavailableView {
                     Label(L10n.text("Изолированный сеанс"), systemImage: "network")
                 } description: {
-                    Text(L10n.text("Вход выполняется вручную на странице. Пароль и cookies не сохраняются после закрытия окна."))
+                    Text(model.rememberSession
+                         ? L10n.text("Войдите на странице. Сеанс сохраняется в отдельном профиле WebKit, пока его принимает сайт. Пароль приложение не хранит.")
+                         : L10n.text("Вход выполняется вручную на странице. Пароль и cookies не сохраняются после закрытия окна."))
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }

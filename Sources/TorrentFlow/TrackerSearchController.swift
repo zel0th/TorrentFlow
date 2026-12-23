@@ -2,8 +2,8 @@ import Foundation
 import Combine
 import WebKit
 
-/// The tracker window owns a disposable website-data store. Neither libtorrent
-/// nor Safari's cookies, system DNS, system proxy or VPN preferences are touched.
+/// The tracker window uses only its route's dedicated WebKit profile or a temporary
+/// store. Neither libtorrent nor Safari's cookies, system DNS, proxy or VPN preferences are touched.
 @MainActor final class TrackerSearchController: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     @Published private(set) var webView: WKWebView?
     @Published private(set) var page: TrackerPage?
@@ -13,7 +13,10 @@ import WebKit
     @Published private(set) var pendingMagnet: URL?
     @Published var query = ""
     @Published var filter = TrackerFilters()
-    @Published private(set) var route: TrackerRoute = .officialProxy
+    @Published private(set) var route = TrackerSessionPreferences.savedRoute()
+    @Published private(set) var rememberSession = TrackerSessionPreferences.remembers()
+    @Published private(set) var clearingSession = false
+    @Published var sortOrder: [TrackerResultComparator] = []
     private var generation = UUID()
     private var timeoutTask: Task<Void, Never>?
     private var parserTask: Task<Void, Never>?
@@ -30,19 +33,48 @@ import WebKit
 
     init(store: AppStore) { self.store = store }
 
-    var results: [TrackerResult] { page?.sanitizedRows.filter { filter.accepts($0) } ?? [] }
+    var results: [TrackerResult] {
+        TrackerResultComparator.sorted(page?.sanitizedRows.filter { filter.accepts($0) } ?? [], by: sortOrder)
+    }
     var previous: URL? { page?.previous.flatMap { TrackerSearchPolicy.allowsPagination($0) ? $0 : nil } }
     var next: URL? { page?.next.flatMap { TrackerSearchPolicy.allowsPagination($0) ? $0 : nil } }
 
     func chooseRoute(_ new: TrackerRoute) {
-        guard new != route, !downloading else { return }
+        guard new != route, !downloading, !clearingSession else { return }
         close()
         route = new
-        notices = L10n.text("Маршрут изменён; для нового сеанса войдите заново при необходимости.")
+        UserDefaults.standard.set(new.rawValue, forKey: TrackerSessionPreferences.routeKey)
+        notices = L10n.text("Маршрут изменён. У каждого маршрута свой сеанс входа.")
+    }
+
+    func setRememberSession(_ value: Bool) {
+        guard value != rememberSession, !downloading, !clearingSession else { return }
+        rememberSession = value
+        UserDefaults.standard.set(value, forKey: TrackerSessionPreferences.rememberKey)
+        if value {
+            close()
+            notices = L10n.text("Сохранение сеанса включено. Войдите на RuTracker при необходимости.")
+        } else {
+            forgetSession()
+        }
+    }
+
+    func forgetSession() {
+        guard !downloading, !clearingSession else { return }
+        close()
+        clearingSession = true
+        TrackerWebConfiguration.clearSavedSessions()
+        Task { [weak self] in
+            await TrackerWebConfiguration.waitForCleanup()
+            guard let self else { return }
+            clearingSession = false
+            notices = L10n.text("Локальные данные входа RuTracker удалены.")
+        }
     }
 
     /// Starts no networking until the user presses Search, Login, Previous, Next or opens a topic.
     private func prepare(_ url: URL) {
+        guard !clearingSession else { return }
         guard TrackerSearchPolicy.allowsForumNavigation(url) else {
             notices = L10n.text("Переход за пределы RuTracker заблокирован.")
             return
@@ -55,13 +87,18 @@ import WebKit
         Task { [weak self] in
             guard let self else { return }
             do {
+                await TrackerWebConfiguration.waitForCleanup()
+                guard generation == token else { return }
                 guard let ruleStore = WKContentRuleListStore.default(),
                       let rules = try await ruleStore.compileContentRuleList(
                         forIdentifier: "TorrentFlow.RuTracker.exactHosts.v1",
                         encodedContentRuleList: TrackerSearchPolicy.contentRulesJSON
                       ) else { throw EngineFailure(message: "Не удалось создать правила изоляции RuTracker.") }
                 guard generation == token else { return }
-                let config = TrackerWebConfiguration.make(route: route, rules: rules)
+                let hints = Bundle.main.url(forResource: "TrackerLoginHints", withExtension: "js")
+                    .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+                let config = TrackerWebConfiguration.make(route: route, rules: rules,
+                    rememberSession: rememberSession, loginHints: hints)
                 // No page JS, extensions, injected account credentials, or remote script messages.
                 let view = WKWebView(frame: .zero, configuration: config)
                 view.navigationDelegate = self
@@ -78,13 +115,13 @@ import WebKit
     }
 
     func search() {
-        guard !downloading, let url = TrackerSearchPolicy.searchURL(query) else { return }
+        guard !downloading, !clearingSession, let url = TrackerSearchPolicy.searchURL(query) else { return }
         requestedFile = nil
         page = nil
         prepare(url)
     }
     func login() {
-        guard !downloading else { return }
+        guard !downloading, !clearingSession else { return }
         requestedFile = nil
         page = nil
         prepare(TrackerSearchPolicy.loginURL)

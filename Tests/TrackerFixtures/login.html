@@ -1,2 +1,4 @@
 <!doctype html><meta charset="utf-8">
-<form action="/forum/login.php"><input name="login_username"><input name="login_password" type="password"><button>Login</button></form>
+<form action="/forum/login.php" method="post"><input name="login_username"><input name="login_password" type="password"><button>Login</button></form>
+<form action="https://evil.invalid/forum/login.php" method="post"><input name="login_username"><input name="login_password" type="password"><button>Foreign</button></form>
+<form action="/forum/login.php" method="get"><input name="login_username"><input name="login_password" type="password"><button>GET</button></form>

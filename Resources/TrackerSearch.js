@@ -61,9 +61,11 @@
         const d = topic(find(row, ["a[href*='dl.php?t=']"]), "/forum/dl.php");
         const sizeEl = find(row, ["td[data-bytes]", "td[data-size]", "td.tor-size", ".tor-size", "td:has(a[href*='dl.php?t='])"]);
         const seedsEl = find(row, ["td[data-seeds]", "td.seedmed", ".seedmed", ".seed", ".tor-seeds"]);
+        const leechesEl = find(row, ["td[data-leechers]", "td[data-leeches]", "td.leechmed", ".leechmed", ".leech", ".tor-leechers"]);
         const dateEl = find(row, ["td[data-ts]", "td[data-time]", ".tor-date", "td.row4", "time[datetime]"]);
         rows.push({title, topicURL:t.url, downloadURL:d && d.id === t.id ? d.url : null,
             sizeBytes:size(sizeEl), seeds:number(seedsEl && (seedsEl.getAttribute("data-seeds") || text(seedsEl))),
+            leeches:number(leechesEl && (leechesEl.getAttribute("data-leechers") || leechesEl.getAttribute("data-leeches") || text(leechesEl))),
             dateEpoch:timestamp(dateEl)});
         if (rows.length >= 250) break;
     }

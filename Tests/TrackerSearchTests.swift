@@ -77,6 +77,60 @@ import AppKit
         }
         check(second.proxyConfigurations.isEmpty, "system route only on explicit selection")
         check(WKWebsiteDataStore.default().proxyConfigurations.count == originalDefault, "default system store unchanged")
+        // A random test profile, never a production identifier or a real login.
+        let profileA = UUID(), profileB = UUID()
+        let remembered = TrackerWebConfiguration.dataStore(route: .officialProxy, rememberSession: true, profileIdentifier: profileA)
+        let rememberedAgain = TrackerWebConfiguration.dataStore(route: .officialProxy, rememberSession: true, profileIdentifier: profileA)
+        let otherRoute = TrackerWebConfiguration.dataStore(route: .systemRoute, rememberSession: true, profileIdentifier: profileB)
+        check(remembered.isPersistent && remembered.identifier == profileA && remembered === rememberedAgain,
+              "remembered profile reused when window reopens")
+        check(otherRoute.isPersistent && otherRoute.identifier != remembered.identifier && otherRoute !== remembered &&
+              remembered.proxyConfigurations.count == 1 && otherRoute.proxyConfigurations.isEmpty, "route profiles and proxy settings stay separate")
+        check(TrackerSessionPreferences.profileID(for: .officialProxy) != TrackerSessionPreferences.profileID(for: .systemRoute),
+              "production routes have distinct profile IDs")
+        let fixtureCookie = HTTPCookie(properties: [
+            .name: "fixture_session", .value: "test-only", .domain: "fixture.invalid",
+            .path: "/", .secure: "TRUE", .expires: Date().addingTimeInterval(3600)
+        ])!
+        await remembered.httpCookieStore.setCookie(fixtureCookie)
+        let savedCookies = await rememberedAgain.httpCookieStore.allCookies()
+        let foreignCookies = await otherRoute.httpCookieStore.allCookies()
+        let temporaryCookies = await first.httpCookieStore.allCookies()
+        check(savedCookies.contains { $0.name == "fixture_session" }, "synthetic cookie survives repeated profile access")
+        check(foreignCookies.isEmpty && temporaryCookies.isEmpty, "cookie does not cross route or private mode")
+        await TrackerWebConfiguration.clearProfile(profileA)
+        let afterClear = TrackerWebConfiguration.dataStore(route: .officialProxy, rememberSession: true, profileIdentifier: profileA)
+        let clearedCookies = await afterClear.httpCookieStore.allCookies()
+        check(clearedCookies.isEmpty, "clearing dedicated profile removes synthetic session cookie")
+        await TrackerWebConfiguration.clearProfile(profileA)
+        await TrackerWebConfiguration.clearProfile(profileB)
+        let testDefaultsName = "TorrentFlowTrackerTests." + UUID().uuidString
+        let testDefaults = UserDefaults(suiteName: testDefaultsName)!
+        defer { testDefaults.removePersistentDomain(forName: testDefaultsName) }
+        check(TrackerSessionPreferences.remembers(in: testDefaults) && TrackerSessionPreferences.savedRoute(in: testDefaults) == .officialProxy,
+              "remember by default; official proxy default")
+        testDefaults.set(false, forKey: TrackerSessionPreferences.rememberKey)
+        testDefaults.set(TrackerRoute.systemRoute.rawValue, forKey: TrackerSessionPreferences.routeKey)
+        check(!TrackerSessionPreferences.remembers(in: testDefaults) && TrackerSessionPreferences.savedRoute(in: testDefaults) == .systemRoute,
+              "remember toggle and explicit route are persisted preferences")
+        testDefaults.set("bad-route", forKey: TrackerSessionPreferences.routeKey)
+        check(TrackerSessionPreferences.savedRoute(in: testDefaults) == .officialProxy, "invalid saved route restores explicit default")
+        let oldIDs = Set(TrackerRoute.allCases.map { TrackerSessionPreferences.profileID(for: $0, in: testDefaults) })
+        TrackerSessionPreferences.retireProfiles(in: testDefaults)
+        let newIDs = Set(TrackerRoute.allCases.map { TrackerSessionPreferences.profileID(for: $0, in: testDefaults) })
+        check(oldIDs.count == 2 && newIDs.count == 2 && oldIDs.isDisjoint(with: newIDs),
+              "logout rotates both profiles before asynchronous cleanup")
+        check(Set(TrackerSessionPreferences.pendingProfiles(in: testDefaults)) == oldIDs, "cleanup queue durable across reopening")
+        for id in oldIDs { TrackerSessionPreferences.finishedCleaning(id, in: testDefaults) }
+        check(TrackerSessionPreferences.pendingProfiles(in: testDefaults).isEmpty &&
+              Set(TrackerRoute.allCases.map { TrackerSessionPreferences.profileID(for: $0, in: testDefaults) }) == newIDs,
+              "cleanup completion does not change active new profile IDs")
+        // Model interruption after recording retirement but before replacing IDs.
+        testDefaults.set(newIDs.map(\.uuidString), forKey: TrackerSessionPreferences.cleanupKey)
+        for id in newIDs { TrackerSessionPreferences.finishedCleaning(id, in: testDefaults) }
+        check(Set(TrackerRoute.allCases.map { TrackerSessionPreferences.profileID(for: $0, in: testDefaults) }).isDisjoint(with: newIDs) &&
+              TrackerSessionPreferences.pendingProfiles(in: testDefaults).isEmpty, "interrupted retirement fails closed")
+
         let rules = try await WKContentRuleListStore.default().compileContentRuleList(
             forIdentifier: "TorrentFlow.RuTracker.tests", encodedContentRuleList: policy.contentRulesJSON)
         check(rules != nil, "WebKit accepts exact-host blocker")
@@ -103,16 +157,61 @@ import AppKit
         let data = try await parse("results")
         let rows = data.sanitizedRows
         check(rows.count == 3 && rows.first?.title == "Debian Linux A", "DOM parser rejects foreign and duplicate IDs")
-        check(rows[0].sizeBytes == 4_294_967_296 && rows[0].seeds == 25 && rows[0].downloadURL != nil, "exact size, seeds, download link")
+        check(rows[0].sizeBytes == 4_294_967_296 && rows[0].seeds == 25 && rows[0].leeches == 3 && rows[0].downloadURL != nil, "exact size, seeds, download link")
         check(rows[1].sizeBytes == 1_610_612_736 && rows[1].downloadURL == nil, "localized size and wrong-topic link")
-        check(rows[2].date == nil && rows[2].seeds == nil, "unknown fields stay unknown")
+        check(rows[2].date == nil && rows[2].seeds == nil && rows[2].leeches == nil, "unknown fields stay unknown")
         check(data.previous?.absoluteString.hasSuffix("start=0") == true && data.next?.absoluteString.hasSuffix("start=100") == true, "nearest pagination links")
         let filters = TrackerFilters(title: "Debian", minBytes: 2_000_000_000, minSeeds: 10, maxAgeDays: 7)
         check(filters.accepts(rows[0], now: Date(timeIntervalSince1970: 1797964800)) && !filters.accepts(rows[1]), "native filters")
+        typealias Comparator = TrackerResultComparator
+        func order(_ column: Comparator.Column, _ direction: SortOrder) -> [URL] {
+            Comparator.sorted(rows, by: [.init(column: column, order: direction)]).map(\.id)
+        }
+        check(order(.size, .forward) == [rows[2].id, rows[1].id, rows[0].id], "size ascending compares bytes")
+        check(order(.size, .reverse) == rows.map(\.id), "size descending compares bytes")
+        for column in [Comparator.Column.seeds, .leeches, .date] {
+            check(order(column, .forward).last == rows[2].id && order(column, .reverse).last == rows[2].id,
+                  "missing numeric field stays last both directions")
+        }
+        check(order(.leeches, .reverse) == [rows[1].id, rows[0].id, rows[2].id], "leechers sort numerically")
+        check(order(.title, .forward) == rows.map(\.id) && order(.title, .reverse) == Array(rows.reversed()).map(\.id), "title sorting uses standard localized comparison in both directions")
+        let tied = [rows[2], rows[0], rows[1]]
+        let identical = Comparator.sorted(tied, by: [])
+        check(identical == tied, "cleared sort returns original page order")
+        let fixtureRows = [
+            TrackerResult(title: "Item 10", topicURL: rows[0].topicURL, downloadURL: nil, sizeBytes: nil, seeds: 2, leeches: nil, dateEpoch: nil),
+            TrackerResult(title: "Item 2", topicURL: rows[1].topicURL, downloadURL: nil, sizeBytes: 7, seeds: 2, leeches: nil, dateEpoch: nil),
+            TrackerResult(title: "Item 2", topicURL: rows[2].topicURL, downloadURL: nil, sizeBytes: 7, seeds: 3, leeches: nil, dateEpoch: nil)
+        ]
+        check(Comparator.sorted(fixtureRows, by: [.init(column: .title)]).map(\.id) == [rows[1].id, rows[2].id, rows[0].id],
+              "natural titles and stable equal-title ordering")
+        check(Comparator.sorted(fixtureRows, by: [.init(column: .title), .init(column: .seeds, order: .reverse)]).map(\.id) == [rows[2].id, rows[1].id, rows[0].id],
+              "secondary sort breaks ties")
+        check(Comparator.sorted(fixtureRows, by: [.init(column: .size, order: .reverse)]).map(\.id) == [rows[1].id, rows[2].id, rows[0].id] &&
+              Comparator.sorted(fixtureRows, by: [.init(column: .size, order: .forward)]).map(\.id) == [rows[1].id, rows[2].id, rows[0].id],
+              "missing size last in both directions, equal bytes remain stable")
+        let filtered = rows.filter { filters.accepts($0, now: Date(timeIntervalSince1970: 1797964800)) }
+        check(Comparator.sorted(filtered, by: [.init(column: .size)]) == [rows[0]], "sorting does not reintroduce filtered rows")
         let signIn = try await parse("login")
         let captcha = try await parse("challenge")
         let empty = try await parse("empty")
         check(signIn.loginRequired && captcha.challenge && empty.explicitEmpty, "login, manual challenge and verified empty results distinct")
+        let hintSource = try String(contentsOf: root.appendingPathComponent("Resources/TrackerLoginHints.js"), encoding: .utf8)
+        let hintConfig = TrackerWebConfiguration.make(route: .systemRoute, rules: rules!, rememberSession: false, loginHints: hintSource)
+        check(!hintConfig.defaultWebpagePreferences.allowsContentJavaScript && hintConfig.userContentController.userScripts.count == 1 &&
+              hintConfig.userContentController.userScripts[0].isForMainFrameOnly, "login metadata script is main-frame-only, page scripts stay disabled")
+        let hintView = WKWebView(frame: .zero, configuration: hintConfig)
+        let hintDelegate = FixtureNavigation()
+        hintView.navigationDelegate = hintDelegate
+        let loginHTML = try String(contentsOf: root.appendingPathComponent("Tests/TrackerFixtures/login.html"), encoding: .utf8)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            hintDelegate.finish = continuation
+            _ = hintView.loadHTMLString(loginHTML, baseURL: url("https://rutracker.org/forum/login.php"))
+        }
+        let hintResult = try await hintView.evaluateJavaScript(
+            #"JSON.stringify(Array.from(document.querySelectorAll("form input")).map(e => e.getAttribute("autocomplete")))"#,
+            in: nil, contentWorld: .defaultClient) as? String
+        check(hintResult == #"["username","current-password",null,null,null,null]"#, "only the exact HTTPS POST login form gets AutoFill metadata")
         print("ALL \(checks) TRACKER SEARCH CHECKS PASSED (offline)")
     }
 }

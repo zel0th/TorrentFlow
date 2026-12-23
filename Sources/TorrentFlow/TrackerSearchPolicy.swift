@@ -132,6 +132,7 @@ struct TrackerResult: Codable, Equatable, Identifiable, Sendable {
     let downloadURL: URL?
     let sizeBytes: Int64?
     let seeds: Int?
+    let leeches: Int?
     let dateEpoch: Double?
     var id: URL { topicURL }
     var date: Date? { dateEpoch.map(Date.init(timeIntervalSince1970:)) }
@@ -143,6 +144,7 @@ struct TrackerResult: Codable, Equatable, Identifiable, Sendable {
         return Self(title: cleaned, topicURL: topicURL, downloadURL: download,
                     sizeBytes: sizeBytes.flatMap { $0 >= 0 ? $0 : nil },
                     seeds: seeds.flatMap { $0 >= 0 ? $0 : nil },
+                    leeches: leeches.flatMap { $0 >= 0 ? $0 : nil },
                     dateEpoch: dateEpoch.flatMap { $0.isFinite && $0 >= 0 && $0 <= 8_000_000_000 ? $0 : nil })
     }
 }
@@ -175,5 +177,106 @@ struct TrackerFilters: Sendable {
             guard let date = r.date, date <= now, now.timeIntervalSince(date) <= Double(maxAgeDays) * 86400 else { return false }
         }
         return true
+    }
+}
+
+/// Compare real numeric fields (not display strings), keeping missing values last
+/// in either direction. Native Table updates this comparator when a header is clicked.
+struct TrackerResultComparator: SortComparator, Sendable {
+    enum Column: Hashable, Sendable { case title, size, seeds, leeches, date }
+    let column: Column
+    var order: SortOrder = .forward
+
+    private func directed(_ result: ComparisonResult) -> ComparisonResult {
+        guard order == .reverse else { return result }
+        switch result {
+        case .orderedAscending: return .orderedDescending
+        case .orderedDescending: return .orderedAscending
+        case .orderedSame: return .orderedSame
+        @unknown default: return .orderedSame
+        }
+    }
+
+    private func compareOptional<T: Comparable>(_ lhs: T?, _ rhs: T?) -> ComparisonResult {
+        switch (lhs, rhs) {
+        case (nil, nil): return .orderedSame
+        case (nil, _): return .orderedDescending
+        case (_, nil): return .orderedAscending
+        case let (a?, b?):
+            return directed(a < b ? .orderedAscending : (a > b ? .orderedDescending : .orderedSame))
+        }
+    }
+
+    func compare(_ lhs: TrackerResult, _ rhs: TrackerResult) -> ComparisonResult {
+        switch column {
+        case .title: return directed(lhs.title.localizedStandardCompare(rhs.title))
+        case .size: return compareOptional(lhs.sizeBytes, rhs.sizeBytes)
+        case .seeds: return compareOptional(lhs.seeds, rhs.seeds)
+        case .leeches: return compareOptional(lhs.leeches, rhs.leeches)
+        case .date: return compareOptional(lhs.dateEpoch, rhs.dateEpoch)
+        }
+    }
+
+    static func sorted(_ rows: [TrackerResult], by comparators: [Self]) -> [TrackerResult] {
+        guard !comparators.isEmpty else { return rows }
+        // Explicit position tie-breaker keeps tracker ordering across identical values.
+        return rows.enumerated().sorted { lhs, rhs in
+            for comparator in comparators {
+                let result = comparator.compare(lhs.element, rhs.element)
+                if result != .orderedSame { return result == .orderedAscending }
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+}
+
+/// Persist only user choices and profile identifiers, never credentials/cookies.
+/// Separate profile identifiers ensure the system route never inherits the proxy session.
+enum TrackerSessionPreferences {
+    static let rememberKey = "TorrentFlow.RuTracker.rememberSession.v1"
+    static let routeKey = "TorrentFlow.RuTracker.route.v1"
+    static let cleanupKey = "TorrentFlow.RuTracker.retiredProfiles.v1"
+    private static let profilePrefix = "TorrentFlow.RuTracker.profile.v1."
+    static func remembers(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: rememberKey) as? Bool ?? true
+    }
+    static func savedRoute(in defaults: UserDefaults = .standard) -> TrackerRoute {
+        defaults.string(forKey: routeKey).flatMap(TrackerRoute.init(rawValue:)) ?? .officialProxy
+    }
+    static func profileID(for route: TrackerRoute, in defaults: UserDefaults = .standard) -> UUID {
+        if let saved = defaults.string(forKey: profilePrefix + route.rawValue), let id = UUID(uuidString: saved) {
+            return id
+        }
+        // First-run profiles are distinct; a logout always retires them.
+        switch route {
+        case .officialProxy: return UUID(uuidString: "0758EB2D-2AA3-40BF-8741-8C3124CFEDD5")!
+        case .systemRoute: return UUID(uuidString: "EB6322C4-84FE-433C-BFE8-2747D5EFA9B9")!
+        }
+    }
+
+    static func pendingProfiles(in defaults: UserDefaults = .standard) -> [UUID] {
+        (defaults.stringArray(forKey: cleanupKey) ?? []).compactMap(UUID.init(uuidString:))
+    }
+
+    static func retireProfiles(in defaults: UserDefaults = .standard) {
+        let retired = TrackerRoute.allCases.map { profileID(for: $0, in: defaults) }
+        let pending = pendingProfiles(in: defaults)
+        // Persist cleanup work before replacing the identifiers. An interruption
+        // cannot cause a previously retired profile to be reused before cleanup.
+        defaults.set(Array(Set(pending + retired)).map(\.uuidString), forKey: cleanupKey)
+        for route in TrackerRoute.allCases {
+            defaults.set(UUID().uuidString, forKey: profilePrefix + route.rawValue)
+        }
+    }
+
+    static func finishedCleaning(_ id: UUID, in defaults: UserDefaults = .standard) {
+        // If a quit interrupted retirement before identifier replacement, retire
+        // that profile now while still holding the cleanup barrier.
+        for route in TrackerRoute.allCases where profileID(for: route, in: defaults) == id {
+            defaults.set(UUID().uuidString, forKey: profilePrefix + route.rawValue)
+        }
+        let remaining = pendingProfiles(in: defaults).filter { $0 != id }
+        if remaining.isEmpty { defaults.removeObject(forKey: cleanupKey) }
+        else { defaults.set(remaining.map(\.uuidString), forKey: cleanupKey) }
     }
 }
