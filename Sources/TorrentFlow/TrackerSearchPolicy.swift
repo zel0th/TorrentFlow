@@ -88,6 +88,35 @@ enum TrackerSearchPolicy {
         return type == "application/x-bittorrent" ||
             (type == "application/octet-stream" && (suggestedFilename ?? "").lowercased().hasSuffix(".torrent"))
     }
+    enum MetadataResponse: Equatable { case accepted, http(Int), html, rejected }
+    static func metadataResponse(_ response: URLResponse, wanted: URL, filename: String) -> MetadataResponse {
+        guard let id = topicID(wanted, path: "/forum/dl.php"), let url = response.url,
+              allowsTorrent(url, forTopic: id), let http = response as? HTTPURLResponse else { return .rejected }
+        guard (200...299).contains(http.statusCode) else { return .http(http.statusCode) }
+        if response.mimeType?.lowercased() == "text/html" { return .html }
+        return validTorrentResponse(url: url, mime: response.mimeType, suggestedFilename: filename,
+                                    length: response.expectedContentLength) ? .accepted : .rejected
+    }
+
+    enum NetworkFailure: Equatable { case dns, tls, timeout, connection, other }
+    static func networkFailure(_ error: NSError) -> NetworkFailure {
+        guard error.domain == NSURLErrorDomain else { return .other }
+        switch error.code {
+        case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed: return .dns
+        case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateHasBadDate,
+             NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasUnknownRoot,
+             NSURLErrorServerCertificateNotYetValid, NSURLErrorClientCertificateRejected,
+             NSURLErrorClientCertificateRequired: return .tls
+        case NSURLErrorTimedOut: return .timeout
+        case NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost,
+             NSURLErrorNotConnectedToInternet: return .connection
+        default: return .other
+        }
+    }
+    static func isNavigationCancellation(_ error: NSError) -> Bool {
+        (error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled) ||
+            (error.domain == "WebKitErrorDomain" && error.code == 102)
+    }
     static func validTorrentBytes(_ data: Data) -> Bool {
         // Full bencode and torrent validation stays with the existing libtorrent stage path.
         data.count > 16 && data.count <= maximumTorrentBytes &&

@@ -16,6 +16,30 @@ import AppKit
     }
 }
 
+/// Verifies WebKit's actual download API, including its existing session cookie,
+/// without external traffic, tracker credentials or media payloads.
+@MainActor final class FixtureDownload: NSObject, WKDownloadDelegate {
+    let target: URL
+    var result: Result<Data, Error>?
+    init(target: URL) { self.target = target }
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String,
+                  completionHandler: @escaping @MainActor @Sendable (URL?) -> Void) {
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              response.mimeType == "application/x-bittorrent", suggestedFilename == "fixture.torrent" else {
+            result = .failure(NSError(domain: "FixtureDownload", code: 1))
+            completionHandler(nil)
+            return
+        }
+        completionHandler(target)
+    }
+    func downloadDidFinish(_ download: WKDownload) {
+        result = Result { try Data(contentsOf: target) }
+    }
+    func download(_ download: WKDownload, didFailWithError error: any Error, resumeData: Data?) {
+        if result == nil { result = .failure(error) }
+    }
+}
+
 @MainActor @main struct TrackerSearchTests {
     static var checks = 0
     static func check(_ condition: @autoclosure () -> Bool, _ title: String) {
@@ -50,6 +74,22 @@ import AppKit
         check(!policy.validTorrentResponse(url: downloadURL, mime: "text/html", suggestedFilename: "file.torrent", length: 100), "HTML login response is not a torrent")
         check(!policy.validTorrentResponse(url: downloadURL, mime: "application/x-bittorrent", suggestedFilename: nil, length: 100_000_000), "oversized metadata rejected")
         check(!policy.validTorrentResponse(url: url("https://evil.invalid/dl.php?t=42"), mime: "application/x-bittorrent", suggestedFilename: nil, length: 100), "foreign redirect cannot import")
+        func response(_ url: URL, _ code: Int, _ mime: String, _ length: Int = 1024) -> HTTPURLResponse {
+            HTTPURLResponse(url: url, statusCode: code, httpVersion: "HTTP/1.1",
+                            headerFields: ["Content-Type": mime, "Content-Length": String(length)])!
+        }
+        check(policy.metadataResponse(response(downloadURL, 200, "application/x-bittorrent"), wanted: downloadURL, filename: "file.torrent") == .accepted, "successful explicit metadata response")
+        check(policy.metadataResponse(response(downloadURL, 403, "application/x-bittorrent"), wanted: downloadURL, filename: "file.torrent") == .http(403), "HTTP rejection cannot stage even with torrent MIME")
+        check(policy.metadataResponse(response(downloadURL, 200, "text/html"), wanted: downloadURL, filename: "file.torrent") == .html, "login HTML has distinct error")
+        check(policy.metadataResponse(response(url("https://rutracker.org/forum/dl.php?t=99"), 200, "application/x-bittorrent"), wanted: downloadURL, filename: "file.torrent") == .rejected, "wrong-topic response rejected")
+        check(policy.metadataResponse(response(downloadURL, 200, "application/octet-stream"), wanted: downloadURL, filename: "file.torrent") == .accepted, "octet-stream with torrent extension accepted")
+        check(policy.metadataResponse(response(downloadURL, 200, "application/x-bittorrent", 100_000_000), wanted: downloadURL, filename: "file.torrent") == .rejected, "oversize response blocked")
+        check(policy.networkFailure(NSError(domain: NSURLErrorDomain, code: NSURLErrorDNSLookupFailed)) == .dns, "actual DNS failure classified")
+        check(policy.networkFailure(NSError(domain: NSURLErrorDomain, code: NSURLErrorSecureConnectionFailed)) == .tls, "actual TLS failure classified")
+        check(policy.networkFailure(NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotConnectToHost)) == .connection, "connection failure is not DNS")
+        check(policy.networkFailure(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)) == .timeout, "timeout distinct from DNS")
+        check(policy.isNavigationCancellation(NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)) &&
+              policy.isNavigationCancellation(NSError(domain: "WebKitErrorDomain", code: 102)), "navigation cancellation is not a DNS failure")
         check(!policy.validTorrentBytes(Data("<html>sign in</html>".utf8)), "HTML never staged as metadata")
         check(policy.validTorrentBytes(Data("d4:infod4:name7:Fixtureee".utf8)), "bencode pre-check only; libtorrent performs full validation")
         check(policy.allowsMagnet(url("magnet:?xt=urn:btih:" + String(repeating: "a", count: 40))), "valid magnet accepted")
@@ -212,6 +252,37 @@ import AppKit
             #"JSON.stringify(Array.from(document.querySelectorAll("form input")).map(e => e.getAttribute("autocomplete")))"#,
             in: nil, contentWorld: .defaultClient) as? String
         check(hintResult == #"["username","current-password",null,null,null,null]"#, "only the exact HTTPS POST login form gets AutoFill metadata")
+        let port = CommandLine.arguments[2]
+        let origin = "http://127.0.0.1:" + port
+        let fixtureConfig = WKWebViewConfiguration()
+        fixtureConfig.websiteDataStore = .nonPersistent()
+        fixtureConfig.defaultWebpagePreferences.allowsContentJavaScript = false
+        let downloadView = WKWebView(frame: .zero, configuration: fixtureConfig)
+        let downloadNavigation = FixtureNavigation()
+        downloadView.navigationDelegate = downloadNavigation
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            downloadNavigation.finish = continuation
+            _ = downloadView.load(URLRequest(url: url(origin + "/fixture")))
+        }
+        let receiver = FixtureDownload(target: tmp.appendingPathComponent("fixture-download.torrent"))
+        let download: WKDownload = await withCheckedContinuation { continuation in
+            downloadView.startDownload(using: URLRequest(url: url(origin + "/fixture.torrent"))) { started in
+                started.delegate = receiver
+                continuation.resume(returning: started)
+            }
+        }
+        let deadline = Date().addingTimeInterval(15)
+        while receiver.result == nil && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard let result = receiver.result else {
+            download.cancel { _ in }
+            fatalError("fixture metadata download timed out")
+        }
+        let received = try result.get()
+        check(policy.validTorrentBytes(received) && received.range(of: Data("fixture.txt".utf8)) != nil,
+              "native WebKit download keeps the page's synthetic session cookie and receives loopback metadata")
+        check(downloadView.url == url(origin + "/fixture"), "native explicit download does not navigate away from the original page")
         print("ALL \(checks) TRACKER SEARCH CHECKS PASSED (offline)")
     }
 }

@@ -454,3 +454,17 @@
 "Соединение только с RuTracker. У каждого маршрута свой сеанс; прокси не используется для пиров." = "RuTracker only. Each route has its own session; peers do not use this proxy.";
 "Автозаполнение: меню поля, если доступно в macOS; иначе введите данные из приложения «Пароли» вручную." = "AutoFill: use the field menu if available on macOS; otherwise enter details from the Passwords app manually.";
 "Войдите на странице. Сеанс сохраняется в отдельном профиле WebKit, пока его принимает сайт. Пароль приложение не хранит." = "Sign in on the page. A separate WebKit profile retains the session while the website accepts it. The app does not save your password.";
+
+"Не удалось начать запрос метаданных. Повторите поиск." = "Could not start the metadata request. Search again.";
+"Получаем метаданные торрента…" = "Retrieving torrent metadata…";
+"Время ожидания метаданных истекло." = "The metadata request timed out.";
+"Файл метаданных превышает допустимый размер." = "The metadata file exceeds the allowed size.";
+"DNS: имя сервера не разрешается." = "DNS: the server name could not be resolved.";
+"TLS: не удалось установить защищённое соединение." = "TLS: could not establish a secure connection.";
+"Истекло время ожидания ответа." = "The response timed out.";
+"Не удалось соединиться с сервером по выбранному маршруту." = "Could not connect to the server using the selected route.";
+"Сетевая ошибка RuTracker." = "RuTracker network error.";
+"Код ошибки: %lld. Маршрут не изменён." = "Error code: %lld. The route has not changed.";
+"Вместо торрента сервер вернул страницу. Проверьте вход или запрос проверки на сайте." = "The server returned a webpage instead of a torrent. Check sign-in or verification on the site.";
+"Не удалось создать временный файл метаданных." = "Could not create the temporary metadata file.";
+"Переход при получении метаданных заблокирован." = "Metadata redirect blocked.";

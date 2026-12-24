@@ -23,6 +23,7 @@ import WebKit
     private var downloadWatchdog: Task<Void, Never>?
     var onImport: (() -> Void)?
     private var requestedFile: URL?
+    private var downloadToken = UUID()
     private var download: WKDownload?
     private var downloadFile: URL?
     private var pendingRequest: URL?
@@ -138,10 +139,55 @@ import WebKit
         prepare(row.topicURL)
     }
     func requestTorrent(_ row: TrackerResult) {
-        guard !downloading, let url = row.sanitized()?.downloadURL else { return }
-        requestedFile = url
-        prepare(url)
+        guard !busy, !downloading, !clearingSession,
+              let url = row.sanitized()?.downloadURL, let view = webView else {
+            notices = L10n.text("Не удалось начать запрос метаданных. Повторите поиск.")
+            return
+        }
+        requestTorrent(url, in: view)
     }
+    /// Both entry points use a download in the already authenticated WebView.
+    /// No main-frame navigation is converted, so a navigation cancellation cannot
+    /// consume the pending import. WebKit owns the cookies, TLS and proxy route.
+    private func requestTorrent(_ url: URL, in view: WKWebView) {
+        guard view === webView, !busy, !downloading, !clearingSession,
+              TrackerSearchPolicy.allowsTorrent(url) else { return }
+        let token = UUID()
+        downloadToken = token
+        parserTask?.cancel(); activeParser = false
+        timeoutTask?.cancel()
+        requestedFile = url
+        downloading = true
+        notices = L10n.text("Получаем метаданные торрента…")
+        downloadWatchdog?.cancel()
+        downloadWatchdog = Task { [weak self] in
+            let deadline = Date().addingTimeInterval(40)
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                guard let self, downloadToken == token, downloading else { return }
+                if Date() >= deadline {
+                    cancelDownload(message: L10n.text("Время ожидания метаданных истекло."))
+                    return
+                }
+                if let download, download.progress.completedUnitCount > Int64(TrackerSearchPolicy.maximumTorrentBytes) {
+                    cancelDownload(message: L10n.text("Файл метаданных превышает допустимый размер."))
+                    return
+                }
+            }
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
+        request.httpMethod = "GET"
+        view.startDownload(using: request) { [weak self, weak view] dl in
+            guard let self, let view, view === webView, downloadToken == token,
+                  downloading, requestedFile == url else {
+                dl.cancel { _ in }
+                return
+            }
+            download = dl
+            dl.delegate = self
+        }
+    }
+
     func cancelNavigation() {
         guard !downloading else { return }
         generation = UUID()
@@ -179,12 +225,31 @@ import WebKit
         }
     }
     private func failure(_ error: Error) {
-        timeoutTask?.cancel(); parserTask?.cancel(); navigation = nil
-        busy = false; activeParser = false; requestedFile = nil
+        // An aborted unrelated page must not cancel an active metadata request.
+        guard !downloading else { return }
         let ns = error as NSError
-        if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
-        // Never dump query strings, cookies, credentials, or proxy responses into logs.
-        notices = L10n.text("RuTracker недоступен. Проверьте DNS, TLS и выбранный маршрут; прямого переключения не было.")
+        if TrackerSearchPolicy.isNavigationCancellation(ns) {
+            timeoutTask?.cancel(); parserTask?.cancel(); navigation = nil
+            busy = false; activeParser = false
+            return
+        }
+        timeoutTask?.cancel(); parserTask?.cancel(); navigation = nil
+        busy = false; activeParser = false
+        notices = networkNotice(ns)
+    }
+
+    private func networkNotice(_ error: NSError) -> String {
+        // Never display URLs, response bodies, account data or proxy credentials.
+        let category = TrackerSearchPolicy.networkFailure(error)
+        let description: String
+        switch category {
+        case .dns: description = L10n.text("DNS: имя сервера не разрешается.")
+        case .tls: description = L10n.text("TLS: не удалось установить защищённое соединение.")
+        case .timeout: description = L10n.text("Истекло время ожидания ответа.")
+        case .connection: description = L10n.text("Не удалось соединиться с сервером по выбранному маршруту.")
+        case .other: description = L10n.text("Сетевая ошибка RuTracker.")
+        }
+        return description + " " + L10n.format("Код ошибки: %lld. Маршрут не изменён.", Int64(error.code))
     }
 
     func webView(_ view: WKWebView, didReceive challenge: URLAuthenticationChallenge,
@@ -197,6 +262,7 @@ import WebKit
     func webView(_ view: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
         guard view === webView, let url = action.request.url else { decisionHandler(.cancel); return }
+        guard !downloading else { decisionHandler(.cancel); return }
         let fromForum = view.url.map(TrackerSearchPolicy.allowsForumNavigation) ?? false
         if action.navigationType == .linkActivated, fromForum, TrackerSearchPolicy.allowsMagnet(url) {
             decisionHandler(.cancel); pendingMagnet = url; return
@@ -212,43 +278,31 @@ import WebKit
             (method == "POST" && ["/forum/login.php", "/forum/tracker.php"].contains(url.path)) else {
             decisionHandler(.cancel); return
         }
-        if action.navigationType == .linkActivated {
-            requestedFile = fromForum && TrackerSearchPolicy.allowsTorrent(url) ? url : nil
-        }
         if TrackerSearchPolicy.allowsTorrent(url) {
-            // Only a deliberate native button or a link clicked on the canonical forum.
-            guard let wanted = requestedFile,
-                  TrackerSearchPolicy.topicID(wanted, path: "/forum/dl.php") ==
-                    TrackerSearchPolicy.topicID(url, path: "/forum/dl.php") else {
-                decisionHandler(.cancel)
+            // Intercept the forum link as well as native +. No arbitrary request,
+            // frame, POST or external redirect is permitted to start an import.
+            decisionHandler(.cancel)
+            if action.navigationType == .linkActivated, fromForum, method == "GET" {
+                requestTorrent(url, in: view)
+            } else {
                 notices = L10n.text("Сначала выберите конкретный торрент.")
-                return
             }
+            return
         }
         if action.targetFrame == nil {
-            // A controlled same-window navigation instead of a new arbitrary browser.
             decisionHandler(.cancel)
             prepare(url)
             return
         }
-        if action.shouldPerformDownload && requestedFile != nil && TrackerSearchPolicy.allowsTorrent(url) {
-            decisionHandler(.download)
-        } else {
-            decisionHandler(.allow)
-        }
+        decisionHandler(.allow)
     }
 
     func webView(_ view: WKWebView, decidePolicyFor response: WKNavigationResponse,
                  decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {
-        guard view === webView, response.isForMainFrame, let url = response.response.url,
+        guard view === webView, !downloading, response.isForMainFrame, let url = response.response.url,
               TrackerSearchPolicy.allowsForumNavigation(url) else { decisionHandler(.cancel); return }
-        if let wanted = requestedFile,
-           TrackerSearchPolicy.topicID(url, path: "/forum/dl.php") ==
-            TrackerSearchPolicy.topicID(wanted, path: "/forum/dl.php"),
-           TrackerSearchPolicy.validTorrentResponse(url: url, mime: response.response.mimeType,
-               suggestedFilename: response.response.suggestedFilename, length: response.response.expectedContentLength) {
-            decisionHandler(.download); return
-        }
+        // A metadata download is never a page navigation.
+        guard !TrackerSearchPolicy.allowsTorrent(url) else { decisionHandler(.cancel); return }
         guard response.canShowMIMEType else {
             decisionHandler(.cancel); requestedFile = nil
             notices = L10n.text("Получен неподдерживаемый тип файла; ничего не добавлено.")
@@ -262,14 +316,13 @@ import WebKit
         }
     }
     func webView(_ view: WKWebView, didStartProvisionalNavigation n: WKNavigation!) {
-        guard view === webView else { return }
+        guard view === webView, !downloading else { return }
         navigation = n
         startTimeout()
     }
     func webView(_ view: WKWebView, didFinish n: WKNavigation!) {
-        guard view === webView, navigation == nil || navigation === n else { return }
+        guard view === webView, !downloading, navigation == nil || navigation === n else { return }
         timeoutTask?.cancel(); navigation = nil; busy = false
-        requestedFile = nil
         guard let url = view.url, TrackerSearchPolicy.allowsForumNavigation(url) else { return }
         guard url.path == "/forum/tracker.php" || url.path == "/forum/login.php" else { return }
         guard let parser = Bundle.main.url(forResource: "TrackerSearch", withExtension: "js"),
@@ -319,30 +372,14 @@ import WebKit
         if view === webView, navigation == nil || navigation === n { failure(error) }
     }
     func webViewWebContentProcessDidTerminate(_ view: WKWebView) {
-        if view === webView { cancelNavigation(); notices = L10n.text("Страница RuTracker завершилась; повторите поиск.") }
+        if view === webView { if downloading { cancelDownload() } else { cancelNavigation() }; notices = L10n.text("Страница RuTracker завершилась; повторите поиск.") }
     }
     func webView(_ view: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? { nil }
 
-    func webView(_ view: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { begin(download, view: view) }
-    func webView(_ view: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { begin(download, view: view) }
-    private func begin(_ dl: WKDownload, view: WKWebView) {
-        timeoutTask?.cancel(); busy = false; navigation = nil
-        guard view === webView, !downloading, requestedFile != nil else { dl.cancel { _ in }; return }
-        download = dl; downloading = true; dl.delegate = self
-        downloadWatchdog?.cancel()
-        downloadWatchdog = Task { [weak self, weak dl] in
-            let deadline = Date().addingTimeInterval(40)
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-                guard let self, let dl, download === dl else { return }
-                if Date() >= deadline || dl.progress.completedUnitCount > Int64(TrackerSearchPolicy.maximumTorrentBytes) {
-                    cancelDownload()
-                    return
-                }
-            }
-        }
-    }
+    // Reject incidental WebKit downloads not initiated by our explicit path.
+    func webView(_ view: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { download.cancel { _ in } }
+    func webView(_ view: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { download.cancel { _ in } }
     func download(_ dl: WKDownload, didReceive challenge: URLAuthenticationChallenge,
                   completionHandler: @escaping @MainActor @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         completionHandler(challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust
@@ -354,19 +391,27 @@ import WebKit
               TrackerSearchPolicy.allowsTorrent(url),
               TrackerSearchPolicy.topicID(url, path: "/forum/dl.php") ==
                 TrackerSearchPolicy.topicID(wanted, path: "/forum/dl.php") else {
-            decisionHandler(.cancel); return
+            decisionHandler(.cancel)
+            if dl === download {
+                cancelDownload(message: L10n.text("Переход при получении метаданных заблокирован."))
+            }
+            return
         }
         decisionHandler(.allow)
     }
     func download(_ dl: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String,
                   completionHandler: @escaping @MainActor @Sendable (URL?) -> Void) {
-        guard dl === download, let wanted = requestedFile, let responseURL = response.url,
-              TrackerSearchPolicy.topicID(responseURL, path: "/forum/dl.php") ==
-                TrackerSearchPolicy.topicID(wanted, path: "/forum/dl.php"),
-              TrackerSearchPolicy.validTorrentResponse(url: responseURL, mime: response.mimeType,
-                  suggestedFilename: suggestedFilename, length: response.expectedContentLength) else {
-            completionHandler(nil); resetDownload(removeFile: true)
-            notices = L10n.text("Получен неподдерживаемый тип файла; ничего не добавлено."); return
+        guard dl === download, let wanted = requestedFile else { completionHandler(nil); return }
+        let outcome = TrackerSearchPolicy.metadataResponse(response, wanted: wanted, filename: suggestedFilename)
+        guard outcome == .accepted else {
+            completionHandler(nil)
+            resetDownload(removeFile: true)
+            switch outcome {
+            case .http(let code): notices = L10n.format("Ответ сервера: %lld", Int64(code))
+            case .html: notices = L10n.text("Вместо торрента сервер вернул страницу. Проверьте вход или запрос проверки на сайте.")
+            case .rejected, .accepted: notices = L10n.text("Получен неподдерживаемый тип файла; ничего не добавлено.")
+            }
+            return
         }
         do {
             // Ignore every server-suggested filename and use a private random directory.
@@ -375,7 +420,10 @@ import WebKit
             let target = folder.appendingPathComponent("metadata.torrent")
             downloadFile = target
             completionHandler(target)
-        } catch { completionHandler(nil); resetDownload(removeFile: true) }
+        } catch {
+            completionHandler(nil); resetDownload(removeFile: true)
+            notices = L10n.text("Не удалось создать временный файл метаданных.")
+        }
     }
     func downloadDidFinish(_ dl: WKDownload) {
         guard dl === download, let file = downloadFile else { return }
@@ -401,26 +449,29 @@ import WebKit
     func download(_ dl: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         guard dl === download else { return }
         resetDownload(removeFile: true)
-        notices = L10n.text("Не удалось получить метаданные торрента.")
+        notices = networkNotice(error as NSError)
     }
     private func resetDownload(removeFile: Bool) {
         if removeFile, let file = downloadFile { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
         downloadWatchdog?.cancel(); downloadWatchdog = nil
+        downloadToken = UUID()
         download = nil; downloadFile = nil; requestedFile = nil; downloading = false
     }
     func cancelDownload() {
-        guard let dl = download else { return }
-        // Invalidate authorisation before asynchronous cancellation completes.
-        requestedFile = nil
-        downloadWatchdog?.cancel(); downloadWatchdog = nil
+        cancelDownload(message: L10n.text("Запрос отменён."))
+    }
+    private func cancelDownload(message: String) {
+        guard downloading else { return }
+        let dl = download
         let folder = downloadFile?.deletingLastPathComponent()
-        dl.cancel { [weak self, weak dl] _ in
-            // Only our random metadata directory; clean it even if the window closes.
-            if let folder { try? FileManager.default.removeItem(at: folder) }
-            guard let self, let dl, download === dl else { return }
-            resetDownload(removeFile: false)
-            notices = L10n.text("Запрос отменён.")
-        }
+        // Invalidate before any async callback; includes the starting phase.
+        resetDownload(removeFile: false)
+        notices = message
+        if let dl {
+            dl.cancel { _ in
+                if let folder { try? FileManager.default.removeItem(at: folder) }
+            }
+        } else if let folder { try? FileManager.default.removeItem(at: folder) }
     }
     func confirmMagnet() {
         guard let magnet = pendingMagnet, TrackerSearchPolicy.allowsMagnet(magnet) else { pendingMagnet = nil; return }
@@ -435,6 +486,6 @@ import WebKit
         webView?.stopLoading()
         webView?.navigationDelegate = nil; webView?.uiDelegate = nil
         webView = nil; page = nil; busy = false; notices = nil
-        if download != nil { cancelDownload() } else { resetDownload(removeFile: true) }
+        if downloading { cancelDownload() } else { resetDownload(removeFile: true) }
     }
 }
