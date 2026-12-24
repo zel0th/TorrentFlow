@@ -119,19 +119,39 @@ import UniformTypeIdentifiers
     }
     var downloads: [Transfer] { transfers.filter { !$0.draft } }
     var visible: [Transfer] {
-        downloads.filter { (!showQueuedOnly || $0.managed) && filter.matches($0) && categoryFilter.matches(categories.label(for: $0.id)) && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)) }.sorted {
+        let filtered: [Transfer] = downloads.filter { transfer in
+            guard !showQueuedOnly || transfer.managed else { return false }
+            guard filter.matches(transfer) else { return false }
+            guard categoryFilter.matches(categories.label(for: transfer.id)) else { return false }
+            return search.isEmpty || transfer.name.localizedCaseInsensitiveContains(search)
+        }
+        return filtered.sorted { left, right in
             if sortByQueue {
-                let left = $0.queueOrder ?? Int.max, right = $1.queueOrder ?? Int.max
-                if left != right { return left < right }
+                let leftPosition: Int = left.queueOrder ?? Int.max
+                let rightPosition: Int = right.queueOrder ?? Int.max
+                if leftPosition != rightPosition { return leftPosition < rightPosition }
             }
-            let comparison = $0.name.localizedStandardCompare($1.name)
-            return comparison == .orderedSame ? $0.id < $1.id : comparison == .orderedAscending
+            let comparison = left.name.localizedStandardCompare(right.name)
+            if comparison == .orderedSame { return left.id < right.id }
+            return comparison == .orderedAscending
         }
     }
     var queueRanks: [String: Int] {
-        let ordered = downloads.compactMap { transfer in transfer.queueOrder.map { (id: transfer.id, position: $0) } }
-            .sorted { $0.position == $1.position ? $0.id < $1.id : $0.position < $1.position }
-        return Dictionary(uniqueKeysWithValues: ordered.enumerated().map { ($0.element.id, $0.offset + 1) })
+        var ordered: [(id: String, position: Int)] = []
+        for transfer in downloads {
+            if let position = transfer.queueOrder {
+                ordered.append((id: transfer.id, position: position))
+            }
+        }
+        ordered.sort { left, right in
+            if left.position == right.position { return left.id < right.id }
+            return left.position < right.position
+        }
+        var entries: [(String, Int)] = []
+        for (index, item) in ordered.enumerated() {
+            entries.append((item.id, index + 1))
+        }
+        return Dictionary(uniqueKeysWithValues: entries)
     }
     var effectiveQuiet: Bool { preferences.alternate || scheduledQuiet }
     @discardableResult private func applyEngineConfiguration() async -> Bool {
