@@ -31,7 +31,9 @@ struct MainView: View {
         .toolbar {
             // Keep tracker search separate from the crowded primary transfer group,
             // and visibly distinct from the download-name search field.
-            ToolbarItem(placement: .navigation) {
+            ToolbarItemGroup(placement: .navigation) {
+                Button { openWindow(id: "network-diagnostics") } label: { Label(L10n.text("Диагностика сети"), systemImage: "network.badge.shield.half.filled") }
+                    .help(L10n.text("Диагностика сети"))
                 Button { openWindow(id: "rutracker-search") } label: {
                     Label(L10n.text("Поиск RuTracker"), systemImage: "globe")
                         .labelStyle(.titleAndIcon)
@@ -55,6 +57,9 @@ struct MainView: View {
         .searchable(text: $store.search, placement: .toolbar, prompt: L10n.text("Имя загрузки"))
         .frame(minWidth: 1060, minHeight: 650)
         .preferredColorScheme(store.preferences.appearance == "light" ? .light : store.preferences.appearance == "dark" ? .dark : nil)
+        .sheet(isPresented: Binding(get: { store.editingCategoryID != nil }, set: { if !$0 { store.editingCategoryID = nil } })) {
+            categoryEditor
+        }
         .sheet(isPresented: $store.showMagnet) { MagnetView(store: store) }
         .sheet(isPresented: Binding(get: { store.draftID != nil }, set: { if !$0 { store.finishDraft(cancel: true) } })) { AddTransferView(store: store).id(store.draftID) }
         .alert(L10n.text("Не удалось выполнить операцию"), isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {
@@ -76,7 +81,8 @@ struct MainView: View {
         .onOpenURL { url in store.importSources([url.isFileURL ? url.path : url.absoluteString]) }
     }
     private var downloadList: some View {
-        Group {
+        let queueRanks = store.queueRanks
+        return Group {
             if store.downloads.isEmpty {
                 ContentUnavailableView {
                     Label(L10n.text("Готов к загрузкам"), systemImage: "arrow.down.circle")
@@ -92,7 +98,7 @@ struct MainView: View {
             } else {
                 List(selection: $store.selectedID) {
                     ForEach(store.visible) { transfer in
-                        TransferRow(transfer: transfer).tag(transfer.id)
+                        TransferRow(transfer: transfer, category: store.categories.label(for: transfer.id), queueRank: queueRanks[transfer.id]).tag(transfer.id)
                             .contextMenu { transferActions(transfer) }
                     }
                 }
@@ -120,9 +126,40 @@ struct MainView: View {
         Button(transfer.paused ? L10n.text("Возобновить") : L10n.text("Приостановить")) { store.command(transfer.id, transfer.paused ? "resume" : "pause") }
         Button(L10n.text("Показать в Finder")) { store.reveal(transfer) }
         Button(L10n.text("Проверить файлы")) { store.command(transfer.id, "verify") }
+        Button(L10n.text("Изменить категорию…")) { store.editCategory(transfer.id) }
+        Menu(L10n.text("Очередь")) {
+            Button(L10n.text("Поставить в очередь")) { store.command(transfer.id, "enqueue") }.disabled(transfer.managed)
+            if transfer.managed {
+                Button(L10n.text("Запустить вне очереди")) { store.command(transfer.id, "resume") }
+                Button(L10n.text("Убрать из очереди и приостановить")) { store.command(transfer.id, "pause") }
+                Divider()
+                Button(L10n.text("В начало очереди")) { store.command(transfer.id, "queue-top") }.disabled(transfer.queueOrder == nil)
+                Button(L10n.text("Выше в очереди")) { store.command(transfer.id, "queue-up") }.disabled(transfer.queueOrder == nil)
+                Button(L10n.text("Ниже в очереди")) { store.command(transfer.id, "queue-down") }.disabled(transfer.queueOrder == nil)
+                Button(L10n.text("В конец очереди")) { store.command(transfer.id, "queue-bottom") }.disabled(transfer.queueOrder == nil)
+            }
+        }
         Divider()
         Button(L10n.text("Удалить из списка…"), role: .destructive) { store.remove(transfer.id) }.disabled(store.busy)
         Button(L10n.text("Удалить вместе с файлами…"), role: .destructive) { store.requestRemoveWithFiles(transfer.id) }.disabled(store.busy)
+    }
+    private var categoryEditor: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            Text(L10n.text("Изменить категорию…")).font(.headline)
+            TextField(L10n.text("Категория"), text: $store.categoryText).textFieldStyle(.roundedBorder)
+            if !store.categories.names.isEmpty {
+                Menu(L10n.text("Выбрать существующую")) {
+                    ForEach(store.categories.names, id: \.self) { name in Button(name) { store.categoryText = name } }
+                }
+            }
+            Text(L10n.text("Пустое название убирает категорию. Файлы не перемещаются.")).font(.caption).foregroundStyle(.secondary)
+            if let error = store.categoryError { Text(error).font(.caption).foregroundStyle(.red) }
+            HStack {
+                Spacer()
+                Button(L10n.text("Отмена")) { store.editingCategoryID = nil }.keyboardShortcut(.cancelAction)
+                Button(L10n.text("Сохранить")) { store.saveCategory() }.keyboardShortcut(.defaultAction)
+            }
+        }.padding(20).frame(width: 440)
     }
     private var statusBar: some View {
         HStack(spacing: 18) {
@@ -138,11 +175,11 @@ struct MainView: View {
             }
             Text("libtorrent \(TorrentEngine.version)").foregroundStyle(.secondary)
             Button { store.preferences.alternate.toggle() } label: {
-                Label(store.preferences.alternate ? L10n.text("Тихий режим включён") : L10n.text("Тихий режим"), systemImage: "tortoise")
+                Label(store.scheduledQuiet ? L10n.text("Тихий режим по расписанию") : store.preferences.alternate ? L10n.text("Тихий режим включён") : L10n.text("Тихий режим"), systemImage: "tortoise")
             }
             .buttonStyle(.borderless)
-            .tint(store.preferences.alternate ? .orange : .secondary)
-            .help(L10n.text("Ограничить скорость до значений тихого режима"))
+            .tint(store.effectiveQuiet ? .orange : .secondary)
+            .help(store.scheduledQuiet ? L10n.text("Расписание продолжит действовать независимо от ручного переключателя.") : L10n.text("Ограничить скорость до значений тихого режима"))
         }
         .font(.system(size: 12))
         .monospacedDigit()
@@ -157,11 +194,22 @@ private struct TransferFilterBar: View {
     @ObservedObject var store: AppStore
     var body: some View {
         let _ = locale
-        HStack(spacing: 6) {
-            ForEach(TransferFilter.allCases) { item in
-                filterButton(item)
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                ForEach(TransferFilter.allCases) { item in filterButton(item) }
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
+            HStack(spacing: 16) {
+                Picker(L10n.text("Категория"), selection: $store.categoryFilter) {
+                    Text(L10n.text("Все категории")).tag(CategoryFilter.all)
+                    Text(L10n.text("Без категории")).tag(CategoryFilter.unassigned)
+                    ForEach(store.categories.names, id: \.self) { name in Text(name).tag(CategoryFilter.label(name)) }
+                }.frame(maxWidth: 330)
+                Toggle(L10n.text("Только очередь"), isOn: $store.showQueuedOnly).toggleStyle(.checkbox)
+                Toggle(L10n.text("По порядку очереди"), isOn: $store.sortByQueue).toggleStyle(.checkbox)
+                Text(L10n.format("В очереди: %lld · ожидают: %lld", Int64(store.downloads.filter(\.managed).count), Int64(store.downloads.filter(\.waitingInQueue).count))).foregroundStyle(.secondary).font(.caption)
+                Spacer()
+            }.controlSize(.small)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -200,6 +248,8 @@ private struct TransferFilterBar: View {
 struct TransferRow: View {
     @Environment(\.locale) private var locale
     let transfer: Transfer
+    var category: String? = nil
+    var queueRank: Int? = nil
     private var color: Color { transfer.phase == "error" ? .orange : transfer.paused ? .secondary : transfer.complete ? .green : FlowStyle.accent }
     var body: some View {
         let _ = locale
@@ -209,6 +259,10 @@ struct TransferRow: View {
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
                     Text(transfer.name).font(.system(size: 15, weight: .semibold)).lineLimit(1)
+                    if let category { Label(category, systemImage: "tag").font(.caption).foregroundStyle(.secondary).lineLimit(1).frame(maxWidth: 150) }
+                    if transfer.managed {
+                        Text(queueRank.map { L10n.format("Очередь №%lld", Int64($0)) } ?? L10n.text("Очередь")).font(.caption).foregroundStyle(.secondary)
+                    }
                     Spacer(minLength: 10)
                     Text(transfer.progress, format: .percent.precision(.fractionLength(1))).font(.system(size: 13, weight: .medium)).monospacedDigit().foregroundStyle(.secondary)
                 }

@@ -9,7 +9,7 @@ final class TorrentEngine: @unchecked Sendable {
     let startupInterface: InterfaceProfile
     private let startupError: String
     static let version: String = { let v = String(cString: tf_version()); return v.hasSuffix(".0") ? String(v.dropLast(2)) : v }()
-    init(root: URL, proxy: SOCKS5Proxy = SOCKS5Proxy(), interface: InterfaceProfile = InterfaceProfile(), port: Int = 51413) {
+    init(root: URL, proxy: SOCKS5Proxy = SOCKS5Proxy(), interface: InterfaceProfile = InterfaceProfile(), port: Int = 51413, startupPreferences: Preferences = Preferences()) {
         startupProxy = proxy.route
         startupInterface = interface.route
         startupError = proxy.enabled && interface.enabled
@@ -21,12 +21,13 @@ final class TorrentEngine: @unchecked Sendable {
         let drafts = root.appendingPathComponent("Drafts", isDirectory: true).path
         handle = queue.sync {
             guard !(proxy.enabled && interface.enabled) else { return nil }
-            if interface.enabled {
-                return tf_create_with_interface(state, drafts, interface.name, interface.signature, Int32(clamping: port))
-            }
-            guard proxy.enabled else { return tf_create(state, drafts) }
-            guard proxy.isUsable, let host = proxy.validatedHost else { return nil }
-            return tf_create_with_proxy(state, drafts, host, Int32(proxy.port))
+            guard !proxy.enabled || proxy.isUsable else { return nil }
+            return tf_create_with_workload(state, drafts, proxy.enabled ? (proxy.validatedHost ?? "") : "",
+                proxy.enabled ? Int32(proxy.port) : 0, interface.name, interface.signature, interface.enabled ? 1 : 0,
+                Int32(clamping: port), Int32(clamping: startupPreferences.startupDownLimit),
+                Int32(clamping: startupPreferences.startupUpLimit), Int32(clamping: startupPreferences.queueDownloads),
+                Int32(clamping: startupPreferences.queueSeeds), startupPreferences.dht ? 1 : 0,
+                startupPreferences.lsd ? 1 : 0, startupPreferences.portMapping ? 1 : 0, startupPreferences.requireEncryption ? 1 : 0)
         }
         if interface.enabled && handle != nil {
             // Independent of the SwiftUI poll and modal panels. Bridge access stays serialized.
@@ -92,10 +93,10 @@ final class TorrentEngine: @unchecked Sendable {
         let r = try await request { h in source.withCString { tf_stage(h, $0) } }
         guard let id = r.id else { throw EngineFailure(message: "Не получен идентификатор задачи") }; return id
     }
-    func commit(_ id: String, path: String, priorities: [Int32], start: Bool, names: [Int: String] = [:]) async throws {
+    func commit(_ id: String, path: String, priorities: [Int32], start: Bool, names: [Int: String] = [:], queued: Bool = false) async throws {
         let values = Dictionary(uniqueKeysWithValues: names.map { (String($0.key), $0.value) })
         let json = String(decoding: try JSONEncoder().encode(values), as: UTF8.self)
-        _ = try await request { h in id.withCString { identifier in path.withCString { path in priorities.withUnsafeBufferPointer { priorities in json.withCString { tf_commit_with_names(h, identifier, path, priorities.baseAddress, Int32(priorities.count), start ? 1 : 0, $0) } } } } }
+        _ = try await request { h in id.withCString { identifier in path.withCString { path in priorities.withUnsafeBufferPointer { priorities in json.withCString { tf_commit_with_names(h, identifier, path, priorities.baseAddress, Int32(priorities.count), queued ? 2 : start ? 1 : 0, $0) } } } } }
     }
     func command(_ id: String, _ command: String) async throws {
         _ = try await request { h in id.withCString { id in command.withCString { tf_command(h, id, $0) } } }

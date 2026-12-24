@@ -130,6 +130,17 @@ final class LocalizationChangeFlag: @unchecked Sendable {
         check(routeSnapshot.hasTrackerRouteWarning && routeSnapshot.status == "Tracker route error", "tracker route error is distinct from DNS")
         let invalid = try JSONDecoder().decode(Preferences.self, from: Data(#"{"language":"unsupported","upLimit":99}"#.utf8))
         check(invalid.language == "system" && invalid.upLimit == 99, "unsupported persisted language retains other settings")
+        check(!old.bandwidthSchedule.enabled && old.queueDownloads == 3 && old.queueSeeds == 5, "old preferences retain their previous rate mode and gain safe queue defaults")
+        var schedulePreferences = old
+        schedulePreferences.bandwidthSchedule = BandwidthSchedule(enabled: true, startMinute: 1320, endMinute: 420)
+        schedulePreferences.queueDownloads = 2; schedulePreferences.queueSeeds = 4
+        let workRestored = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(schedulePreferences))
+        check(workRestored == schedulePreferences, "schedule and queue settings persist without changing route preferences")
+        let damagedQueue = try JSONDecoder().decode(Preferences.self, from: Data(#"{"upLimit":123,"queueDownloads":0,"queueSeeds":900,"bandwidthSchedule":"broken"}"#.utf8))
+        check(damagedQueue.queueDownloads == 1 && damagedQueue.queueSeeds == 50 && !damagedQueue.bandwidthSchedule.enabled && damagedQueue.upLimit == 123, "invalid new workload settings do not reset existing preferences")
+        let waitingSnapshot = stalledSnapshot.replacingOccurrences(of: #""phase":"downloading""#, with: #""phase":"paused","autoManaged":true,"queuePosition":0"#)
+        let waiting = try JSONDecoder().decode(Transfer.self, from: Data(waitingSnapshot.utf8))
+        check(waiting.waitingInQueue && waiting.queueOrder == 0 && !waiting.paused && !TransferFilter.paused.matches(waiting) && waiting.status == "Waiting in queue", "managed waiting differs from explicit manual pause")
         print("ALL \(checks) LOCALIZATION CHECKS PASSED")
     }
 }

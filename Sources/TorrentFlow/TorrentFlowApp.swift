@@ -41,9 +41,16 @@ import AppKit
                     Button(L10n.text("Удалить из списка…")) { if let t = store.selected { store.remove(t.id) } }.keyboardShortcut(.delete, modifiers: .command).disabled(store.selected == nil || store.busy)
                     Button(L10n.text("Удалить вместе с файлами…")) { if let t = store.selected { store.requestRemoveWithFiles(t.id) } }.disabled(store.selected == nil || store.busy)
                 }
-                CommandGroup(after: .toolbar) { Button(L10n.text("Показать инспектор")) { store.inspector.toggle() }.keyboardShortcut("i", modifiers: [.command, .option]) }
+                CommandGroup(after: .toolbar) {
+                    Button(L10n.text("Показать инспектор")) { store.inspector.toggle() }.keyboardShortcut("i", modifiers: [.command, .option])
+                    Button(L10n.text("Диагностика сети")) { openWindow(id: "network-diagnostics") }.keyboardShortcut("d", modifiers: [.command, .option])
+                }
                 CommandGroup(replacing: .help) { Button(L10n.text("Справка TorrentFlow")) { if let url = L10n.resourceURL("Help", withExtension: "html") { NSWorkspace.shared.open(url) } } }
             }
+        Window(L10n.text("Диагностика сети"), id: "network-diagnostics") {
+            NetworkDiagnosticsView(store: store)
+                .tint(FlowStyle.accent).environment(\.locale, L10n.locale)
+        }.defaultSize(width: 740, height: 650)
         Window(L10n.text("Поиск RuTracker"), id: "rutracker-search") {
             TrackerSearchView(store: store)
                 .tint(FlowStyle.accent).environment(\.locale, L10n.locale)

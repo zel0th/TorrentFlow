@@ -15,6 +15,14 @@ import UniformTypeIdentifiers
         didSet { if oldValue != inspectorTab { Task { await refreshDetails() } } }
     }
     @Published var filter: TransferFilter = .all { didSet { reconcileSelection() } }
+    @Published var categoryFilter: CategoryFilter = .all { didSet { reconcileSelection() } }
+    @Published var sortByQueue = false { didSet { reconcileSelection() } }
+    @Published var showQueuedOnly = false { didSet { reconcileSelection() } }
+    @Published private(set) var categories = TransferCategories()
+    @Published private(set) var scheduledQuiet = false
+    @Published var editingCategoryID: String?
+    @Published var categoryText = ""
+    @Published var categoryError: String?
     @Published var search = "" { didSet { reconcileSelection() } }
     @Published var inspector = true {
         didSet { if inspector { Task { await refreshDetails() } } else { peers = [] } }
@@ -34,6 +42,7 @@ import UniformTypeIdentifiers
             if oldValue.language != preferences.language { L10n.configure(preferences.language) }
             updateSleepPrevention()
             if let bytes = try? JSONEncoder().encode(preferences) { UserDefaults.standard.set(bytes, forKey: "preferences.v1") }
+            scheduledQuiet = preferences.bandwidthSchedule.isActive()
             var previous = oldValue
             previous.language = preferences.language
             previous.socks5Proxy = preferences.socks5Proxy // Startup-only; edits do not reconfigure the current session.
@@ -43,13 +52,17 @@ import UniformTypeIdentifiers
             configTask = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(250))
                 guard !Task.isCancelled, let self else { return }
-                do { try await engine.configure(preferences) } catch { self.error = error.localizedDescription }
+                await applyEngineConfiguration()
             }
         }
     }
     let engine: TorrentEngine
     private var pollTask: Task<Void, Never>?
     private var configTask: Task<Void, Never>?
+    private var lastAttemptedConfiguration: Preferences?
+    private var configurationInProgress = false
+    private var categoryRecordDamaged = false
+    private let categoriesKey = "transfer-categories.v1"
     private var queuedDrafts: [String] = []
     private var advancingDraft = false
     private var importing = false
@@ -76,21 +89,21 @@ import UniformTypeIdentifiers
         if let custom = ProcessInfo.processInfo.environment["TORRENTFLOW_STATE_ROOT"] { root = URL(fileURLWithPath: custom) }
         else { root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.appendingPathComponent("TorrentFlow", isDirectory: true) }
         engine = TorrentEngine(root: root, proxy: restoredPreferences.socks5Proxy,
-                               interface: restoredPreferences.interfaceProfile, port: restoredPreferences.port)
+                               interface: restoredPreferences.interfaceProfile, port: restoredPreferences.port, startupPreferences: restoredPreferences)
+        scheduledQuiet = restoredPreferences.bandwidthSchedule.isActive()
+        if let saved = TransferCategories.restore(UserDefaults.standard.data(forKey: categoriesKey)) { categories = saved }
+        else { categoryRecordDamaged = true }
         if restoredPreferences.interfaceProfile.enabled {
             networkStatus = NetworkStatus(state: restoredPreferences.socks5Proxy.enabled ? "conflict" : "starting",
                                           interfaceName: restoredPreferences.interfaceProfile.name, blocked: true)
         }
         pollTask = Task { [weak self] in
             guard let self else { return }
-            do { try await engine.configure(preferences) } catch {
-                self.error = error.localizedDescription
-                if engine.startupProxy.enabled && (!engine.startupProxy.isUsable || engine.startupInterface.enabled) { return }
-                // Invalid startup port or engine initialization must not trigger repeating error alerts.
-                if engine.startupInterface.enabled { return }
-            }
+            let configured = await applyEngineConfiguration()
+            if !configured && (engine.startupProxy.enabled && (!engine.startupProxy.isUsable || engine.startupInterface.enabled) || engine.startupInterface.enabled) { return }
             var lastSave = Date()
             while !Task.isCancelled {
+                await applyEngineConfiguration()
                 await refresh()
                 if Date().timeIntervalSince(lastSave) >= 15 {
                     do { try await engine.save() } catch { self.error = error.localizedDescription }
@@ -105,7 +118,69 @@ import UniformTypeIdentifiers
         if preferences.language == "system" { L10n.configure("system") }
     }
     var downloads: [Transfer] { transfers.filter { !$0.draft } }
-    var visible: [Transfer] { downloads.filter { filter.matches($0) && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)) }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } }
+    var visible: [Transfer] {
+        downloads.filter { (!showQueuedOnly || $0.managed) && filter.matches($0) && categoryFilter.matches(categories.label(for: $0.id)) && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)) }.sorted {
+            if sortByQueue {
+                let left = $0.queueOrder ?? Int.max, right = $1.queueOrder ?? Int.max
+                if left != right { return left < right }
+            }
+            let comparison = $0.name.localizedStandardCompare($1.name)
+            return comparison == .orderedSame ? $0.id < $1.id : comparison == .orderedAscending
+        }
+    }
+    var queueRanks: [String: Int] {
+        let ordered = downloads.compactMap { transfer in transfer.queueOrder.map { (id: transfer.id, position: $0) } }
+            .sorted { $0.position == $1.position ? $0.id < $1.id : $0.position < $1.position }
+        return Dictionary(uniqueKeysWithValues: ordered.enumerated().map { ($0.element.id, $0.offset + 1) })
+    }
+    var effectiveQuiet: Bool { preferences.alternate || scheduledQuiet }
+    @discardableResult private func applyEngineConfiguration() async -> Bool {
+        let active = preferences.bandwidthSchedule.isActive()
+        if active != scheduledQuiet { scheduledQuiet = active }
+        guard !stopping, !configurationInProgress else { return true }
+        var effective = preferences
+        effective.alternate = preferences.alternate || active
+        // Startup-only route settings and unrelated UI values are not re-applied.
+        effective.language = "system"
+        effective.appearance = "system"
+        effective.filterFont = 17
+        effective.downloadPath = ""
+        effective.startImmediately = true
+        effective.confirmRemove = true
+        effective.preventSleepWhileDownloading = true
+        effective.socks5Proxy = engine.startupProxy
+        effective.interfaceProfile = engine.startupInterface
+        effective.bandwidthSchedule = BandwidthSchedule()
+        guard effective != lastAttemptedConfiguration else { return true }
+        configurationInProgress = true
+        lastAttemptedConfiguration = effective
+        defer { configurationInProgress = false }
+        do { try await engine.configure(effective); return true }
+        catch { self.error = error.localizedDescription; return false }
+    }
+    func editCategory(_ id: String) {
+        guard downloads.contains(where: { $0.id == id }) else { return }
+        editingCategoryID = id; categoryText = categories.label(for: id) ?? ""; categoryError = nil
+    }
+    func saveCategory() {
+        guard let id = editingCategoryID else { return }
+        guard downloads.contains(where: { $0.id == id }) else { editingCategoryID = nil; return }
+        guard !categoryRecordDamaged else { categoryError = L10n.text("Список категорий повреждён; сохранённые данные не перезаписаны."); return }
+        var updated = categories
+        guard updated.assign(categoryText, to: id), let data = try? JSONEncoder().encode(updated), data.count <= TransferCategories.maximumRecordBytes else {
+            categoryError = L10n.text("Введите короткое название категории без управляющих символов."); return
+        }
+        categories = updated; UserDefaults.standard.set(data, forKey: categoriesKey)
+        editingCategoryID = nil
+        if case .label(let name) = categoryFilter, !categories.names.contains(name) { categoryFilter = .all }
+        reconcileSelection()
+    }
+    private func forgetCategory(_ id: String) {
+        guard categories.label(for: id) != nil, !categoryRecordDamaged else { return }
+        categories.remove(id)
+        if let data = try? JSONEncoder().encode(categories) { UserDefaults.standard.set(data, forKey: categoriesKey) }
+        if case .label(let name) = categoryFilter, !categories.names.contains(name) { categoryFilter = .all }
+    }
     var selected: Transfer? { downloads.first { $0.id == selectedID } }
     var draft: Transfer? { transfers.first { $0.id == draftID } }
     var downloadRate: Int64 { downloads.reduce(0) { $0 + $1.downloadRate } }
@@ -237,14 +312,14 @@ import UniformTypeIdentifiers
             if !queuedDrafts.isEmpty { let next = queuedDrafts.removeFirst(); try? await Task.sleep(for: .milliseconds(300)); draftID = next }
         }
     }
-    func commit(path: String, priorities: [Int32], start: Bool, names: [Int: String] = [:]) async -> Bool {
+    func commit(path: String, priorities: [Int32], start: Bool, names: [Int: String] = [:], queued: Bool = false) async -> Bool {
         guard !busy, let draftID else { return false }; busy = true; defer { busy = false }
         editorError = nil
-        do { try await engine.commit(draftID, path: path, priorities: priorities, start: start, names: names); selectedID = draftID; finishDraft(); return true }
+        do { try await engine.commit(draftID, path: path, priorities: priorities, start: start, names: names, queued: queued); selectedID = draftID; finishDraft(); return true }
         catch { editorError = error.localizedDescription; return false }
     }
     func command(_ id: String, _ command: String) {
-        Task { do { try await engine.command(id, command); await refresh() } catch { self.error = error.localizedDescription } }
+        Task { do { try await engine.command(id, command); if command == "remove" { forgetCategory(id) }; await refresh() } catch { self.error = error.localizedDescription } }
     }
     func applyPriorities(_ id: String, values: [Int32]) {
         Task { do { try await engine.priorities(id, values); await refresh(); try await engine.save() } catch { self.error = error.localizedDescription } }
@@ -334,6 +409,7 @@ import UniformTypeIdentifiers
                 }.value
                 if failures.isEmpty {
                     try await engine.command(id, "finalize-remove")
+                    forgetCategory(id)
                     // Remove only now-empty directories derived from this torrent's file paths.
                     let destination = root
                     await Task.detached(priority: .utility) {

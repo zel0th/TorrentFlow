@@ -297,6 +297,12 @@ int main(int argc,char **argv){@autoreleasepool {try {
     bool noPayload=true;for(auto const& f:path::recursive_directory_iterator(drafts))if(f.is_regular_file())noPayload=false;
     check(noPayload,"metadata discovery creates no content files");
     check(tracker.requests>0,"peer discovered from real HTTP tracker");
+    bool observedResponse=false;
+    for(NSDictionary* observation in metadata[@"trackerObservations"]) {
+        if([observation[@"url"] isEqual:[NSString stringWithUTF8String:tracker.url().c_str()]])
+            observedResponse|=[observation[@"state"] isEqual:@"responded"] || [observation[@"state"] isEqual:@"mixed"];
+    }
+    check(observedResponse,"native diagnostic state records an actual successful loopback tracker response");
 #ifdef TF_DIAGNOSTICS_TEST
     bool metadataEvent=false,trackerEvent=false;
     auto metadataDetails=success(tf_details(engine,id.UTF8String));

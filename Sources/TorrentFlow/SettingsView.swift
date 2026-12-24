@@ -46,11 +46,15 @@ struct SettingsView: View {
             }
             Toggle(L10n.text("Подтверждать удаление загрузки из списка"), isOn: $store.preferences.confirmRemove)
             Text(L10n.text("Liquid Glass следует системным настройкам прозрачности и контрастности.")).font(.callout).foregroundStyle(.secondary)
+            Link(L10n.text("Открыть выпуски на GitHub"), destination: URL(string: "https://github.com/zel0th/TorrentFlow/releases")!)
+            Text(L10n.text("Обновления проверяются вручную на странице выпусков. Приложение не загружает и не устанавливает их самостоятельно."))
+                .font(.caption).foregroundStyle(.secondary)
             Spacer()
-            HStack { Text("TorrentFlow \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.6")"); Spacer(); Text("libtorrent \(TorrentEngine.version)") }.font(.caption).foregroundStyle(.secondary)
+            HStack { Text("TorrentFlow \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.9")"); Spacer(); Text("libtorrent \(TorrentEngine.version)") }.font(.caption).foregroundStyle(.secondary)
         }.padding(18)
     }
     private var downloads: some View {
+        ScrollView {
         VStack(alignment: .leading, spacing: 14) {
             PanelTitle(title: L10n.text("Загрузки"), subtitle: L10n.text("Место сохранения и запуск новых задач"))
             GroupBox(L10n.text("Папка по умолчанию")) {
@@ -68,11 +72,21 @@ struct SettingsView: View {
                     Text(L10n.text("Для .torrent и magnet всегда открывается окно с папкой, файлами и приоритетами. В magnet сначала загружаются только метаданные.")).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
             }
+            GroupBox(L10n.text("Очередь")) {
+                VStack(alignment: .leading, spacing: 9) {
+                    Stepper(L10n.format("Активные загрузки очереди: %lld", Int64(store.preferences.queueDownloads)), value: $store.preferences.queueDownloads, in: 1...50)
+                    Stepper(L10n.format("Активные раздачи очереди: %lld", Int64(store.preferences.queueSeeds)), value: $store.preferences.queueSeeds, in: 1...50)
+                    Text(L10n.text("Лимиты действуют на задачи, явно переданные в очередь. Ручной запуск и пауза выводят задачу из неё; проверки файлов и внутренний планировщик могут влиять на момент запуска."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }.padding(12)
+            }
             Text(L10n.text("Задачи и их прогресс сохраняются автоматически. Удаление из списка сохраняет файлы на диске.")).font(.callout).foregroundStyle(.secondary)
             Spacer()
         }.padding(18)
+        }
     }
     private var speed: some View {
+        ScrollView {
         VStack(alignment: .leading, spacing: 16) {
             PanelTitle(title: L10n.text("Скорость"), subtitle: L10n.text("Лимиты в КиБ/с · 0 — без ограничения"))
             GroupBox(L10n.text("Обычный режим")) {
@@ -88,6 +102,21 @@ struct SettingsView: View {
                     }
                 }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
             }
+            GroupBox(L10n.text("Ежедневное расписание тихого режима")) {
+                VStack(alignment: .leading, spacing: 11) {
+                    Toggle(L10n.text("Включить по времени"), isOn: $store.preferences.bandwidthSchedule.enabled)
+                    HStack(spacing: 24) {
+                        scheduleTime(L10n.text("С"), minute: $store.preferences.bandwidthSchedule.startMinute)
+                        scheduleTime(L10n.text("До"), minute: $store.preferences.bandwidthSchedule.endMinute)
+                    }.disabled(!store.preferences.bandwidthSchedule.enabled)
+                    if store.preferences.bandwidthSchedule.enabled && !store.preferences.bandwidthSchedule.isValid {
+                        Text(L10n.text("Укажите разное время начала и окончания.")).font(.caption).foregroundStyle(.orange)
+                    }
+                    Text(L10n.text("Расписание повторяется каждый день по местному времени, в том числе через полночь. Ручное включение тихого режима действует независимо от расписания."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if store.scheduledQuiet { Label(L10n.text("Тихий режим по расписанию"), systemImage: "clock.fill").foregroundStyle(.orange) }
+                }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            }
             HStack {
                 Text(L10n.text("Остановить раздачу при рейтинге"))
                 TextField("0", value: Binding(get: { store.preferences.ratioLimit }, set: { store.preferences.ratioLimit = min(1000, max(0, $0)) }), format: .number).frame(width: 70).textFieldStyle(.roundedBorder)
@@ -95,6 +124,18 @@ struct SettingsView: View {
             }
             Spacer()
         }.padding(18)
+        }
+    }
+    private func scheduleTime(_ title: String, minute: Binding<Int>) -> some View {
+        let safeValue = min(1439, max(0, minute.wrappedValue))
+        let hour = Binding(get: { min(1439, max(0, minute.wrappedValue)) / 60 }, set: { minute.wrappedValue = $0 * 60 + min(1439, max(0, minute.wrappedValue)) % 60 })
+        let remainder = Binding(get: { min(1439, max(0, minute.wrappedValue)) % 60 }, set: { minute.wrappedValue = min(1439, max(0, minute.wrappedValue)) / 60 * 60 + $0 })
+        return HStack(spacing: 6) {
+            Text(title)
+            Picker(L10n.text("Часы"), selection: hour) { ForEach(0..<24) { Text(String(format: "%02d", $0)).tag($0) } }.labelsHidden().frame(width: 65).accessibilityLabel(L10n.text("Часы"))
+            Text(":")
+            Picker(L10n.text("Минуты"), selection: remainder) { ForEach(0..<60) { Text(String(format: "%02d", $0)).tag($0) } }.labelsHidden().frame(width: 65).accessibilityLabel(L10n.text("Минуты"))
+        }.accessibilityElement(children: .contain).accessibilityLabel(title + " " + String(format: "%02d:%02d", safeValue / 60, safeValue % 60))
     }
     private var network: some View {
         ScrollView {

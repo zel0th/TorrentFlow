@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #include "TorrentBridge.h"
 #include "NetworkInventory.hpp"
+#include "WorkloadOptions.hpp"
 #include <libtorrent/session.hpp>
 #include <libtorrent/session_params.hpp>
 #include <libtorrent/torrent_handle.hpp>
@@ -31,6 +32,7 @@
 #include <set>
 #include <cctype>
 #include <limits>
+#include <tuple>
 
 namespace lt = libtorrent;
 namespace path = std::filesystem;
@@ -53,6 +55,30 @@ static bool isTrackerRouteError(lt::error_code const& error) {
     return error == boost::asio::error::host_unreachable
         || error == boost::asio::error::network_unreachable
         || error == boost::asio::error::network_down;
+}
+static void applyWorkload(lt::settings_pack& p, tfwork::Limits const& limits) {
+    p.set_int(lt::settings_pack::download_rate_limit, limits.downBytes());
+    p.set_int(lt::settings_pack::upload_rate_limit, limits.upBytes());
+    p.set_int(lt::settings_pack::active_downloads, limits.activeDownloads());
+    p.set_int(lt::settings_pack::active_seeds, limits.activeSeeds());
+    p.set_int(lt::settings_pack::active_limit, limits.activeTotal());
+    p.set_bool(lt::settings_pack::dont_count_slow_torrents, false);
+    p.set_int(lt::settings_pack::auto_manage_interval, 5);
+}
+static const char* trackerState(lt::announce_entry const& tracker) {
+    tfwork::TrackerEvidence evidence;
+    for (auto const& endpoint : tracker.endpoints) {
+        if (!endpoint.enabled) continue;
+        for (auto const& hash : endpoint.info_hashes) {
+            evidence.pending |= hash.updating;
+            if (hash.last_error) {
+                if (isTrackerDNSError(hash.last_error)) evidence.dns = true;
+                else if (isTrackerRouteError(hash.last_error)) evidence.route = true;
+                else evidence.error = true;
+            } else if (hash.start_sent) evidence.success = true;
+        }
+    }
+    return evidence.state();
 }
 static bool trackerHasFailure(lt::announce_entry const& tracker, bool (*predicate)(lt::error_code const&)) {
     bool failed = false;
@@ -182,7 +208,8 @@ struct Engine {
         throw std::runtime_error("Превышено время ожидания: "+operation);
     }
     Engine(std::string s, std::string d, std::string const& proxyHost = {}, int proxyPort = 0,
-           tfnet::Guard selectedRoute = {}, int interfacePort = 51413)
+           tfnet::Guard selectedRoute = {}, int interfacePort = 51413, tfwork::Limits workload = {},
+           bool dht = true, bool lsd = true, bool mapping = true, bool encryption = false)
         : state(s), staging(d), usesSOCKS5(!proxyHost.empty()), route(std::move(selectedRoute)) {
         if (usesSOCKS5 && route.selected) throw std::runtime_error("Нельзя объединить SOCKS5 и привязку к интерфейсу.");
         if (route.selected) {
@@ -192,15 +219,19 @@ struct Engine {
         path::create_directories(state);
         path::create_directories(staging);
         lt::settings_pack cfg;
-        cfg.set_str(lt::settings_pack::user_agent, std::string("TorrentFlow/0.2.6 libtorrent/") + LIBTORRENT_VERSION);
+        cfg.set_str(lt::settings_pack::user_agent, std::string("TorrentFlow/0.2.9 libtorrent/") + LIBTORRENT_VERSION);
         cfg.set_int(lt::settings_pack::alert_mask, lt::alert_category::error | lt::alert_category::status | lt::alert_category::storage | lt::alert_category::tracker | lt::alert_category::port_mapping | lt::alert_category::performance_warning);
         cfg.set_int(lt::settings_pack::alert_queue_size, 1000);
         cfg.set_int(lt::settings_pack::connections_limit, 400);
-        cfg.set_bool(lt::settings_pack::enable_dht, true);
+        cfg.set_str(lt::settings_pack::listen_interfaces,"0.0.0.0:"+std::to_string(interfacePort)+",[::]:"+std::to_string(interfacePort));
+        applyWorkload(cfg, workload);
+        cfg.set_bool(lt::settings_pack::enable_dht, dht);
         cfg.set_str(lt::settings_pack::dht_bootstrap_nodes,"dht.libtorrent.org:25401,router.bittorrent.com:6881,dht.transmissionbt.com:6881");
-        cfg.set_bool(lt::settings_pack::enable_lsd, true);
-        cfg.set_bool(lt::settings_pack::enable_upnp, true);
-        cfg.set_bool(lt::settings_pack::enable_natpmp, true);
+        cfg.set_bool(lt::settings_pack::enable_lsd, lsd);
+        cfg.set_bool(lt::settings_pack::enable_upnp, mapping);
+        cfg.set_bool(lt::settings_pack::enable_natpmp, mapping);
+        cfg.set_int(lt::settings_pack::out_enc_policy,encryption?lt::settings_pack::pe_forced:lt::settings_pack::pe_enabled);
+        cfg.set_int(lt::settings_pack::in_enc_policy,encryption?lt::settings_pack::pe_forced:lt::settings_pack::pe_enabled);
         // Try all user-provided trackers in parallel instead of waiting for a dead
         // first tracker/tier before a healthy fallback can reveal a metadata peer.
         cfg.set_bool(lt::settings_pack::announce_to_all_tiers, true);
@@ -249,17 +280,45 @@ struct Engine {
         else if(NSString *bundlePath=[NSBundle.mainBundle pathForResource:@"GeoIP" ofType:@"bin"]) geoPath=bundlePath.UTF8String;
         if(geoPath.empty() || !tfgeo::load(geoPath)) log("warning","Локальная база стран IP недоступна; страны пиров не определяются");
 #endif
-        for (auto const& file: path::directory_iterator(state)) {
-            if (file.path().extension() != ".resume") continue;
+        // Recreate the saved native queue order by adding resume records in order.
+        // Missing or damaged auxiliary order is not authority to change pause flags.
+        std::map<std::string,std::size_t> order;
+        std::set<std::string> managedIDs;
+        try {
+            auto queueFile=path::path(state)/"queue.order";
+            if(path::is_regular_file(queueFile)&&path::file_size(queueFile)<=1024*1024) {
+                std::ifstream in(queueFile); std::string line;
+                while(std::getline(in,line)&&order.size()<20000) {
+                    if(line.size()<3||line.size()>130||line[1]!='\t'||(line[0]!='M'&&line[0]!='N')) continue;
+                    auto id=line.substr(2);
+                    if(order.emplace(id,order.size()).second && line[0]=='M') managedIDs.insert(id);
+                }
+            }
+        } catch(...) { order.clear(); managedIDs.clear(); }
+        std::vector<path::path> resumes;
+        for(auto const& file:path::directory_iterator(state)) if(file.path().extension()==".resume") resumes.push_back(file.path());
+        auto rank=[&](path::path const& p) { auto i=order.find(p.stem().string());return i==order.end()?std::numeric_limits<std::size_t>::max():i->second; };
+        std::sort(resumes.begin(),resumes.end(),[&](auto const& a,auto const& b){auto ar=rank(a),br=rank(b);return ar==br?a<b:ar<br;});
+        for (auto const& file:resumes) {
             try {
-                std::ifstream in(file.path(), std::ios::binary);
+                std::ifstream in(file, std::ios::binary);
                 std::vector<char> bytes((std::istreambuf_iterator<char>(in)), {});
                 lt::error_code ec;
                 auto p = lt::read_resume_data(bytes, ec);
-                if (ec || p.save_path.empty()) { log("warning","Не удалось прочитать сохранённую задачу: "+file.path().filename().string()); continue; }
-                p.flags &= ~lt::torrent_flags::auto_managed;
+                if (ec || p.save_path.empty()) { log("warning","Не удалось прочитать сохранённую задачу: "+file.filename().string()); continue; }
+                // Both the resume flags and the auxiliary membership record must agree.
+                // Missing ledger, interrupted writes, and legacy resume data never
+                // turn a manually paused job into an automatically started job.
+                auto id=file.stem().string();
+                if(bool(p.flags & lt::torrent_flags::auto_managed)) {
+                    p.flags |= lt::torrent_flags::paused;
+                    if(!managedIDs.count(id)) {
+                        p.flags &= ~lt::torrent_flags::auto_managed;
+                        log("warning","Очередь не подтверждена; задача восстановлена на паузе",id);
+                    }
+                }
                 auto h = session->add_torrent(p, ec);
-                if (!ec) { auto id=file.path().stem().string(); entries.emplace(id, Entry{id, false, std::move(p), h}); log("info","Задача восстановлена",id); }
+                if (!ec) { entries.emplace(id, Entry{id, false, std::move(p), h}); log("info","Задача восстановлена",id); }
                 else log("error","Не удалось восстановить задачу: "+ec.message());
             } catch (std::exception const& ex) { log("warning",std::string("Ошибка восстановления задачи: ")+ex.what()); }
         }
@@ -281,6 +340,7 @@ struct Engine {
         log("warning","Удаление файлов не завершено; задача восстановлена на паузе",item.id);
     }
     void save() {
+        std::vector<std::tuple<int,std::string,bool>> queueOrder;
         for (auto& [id,e]: entries) {
             if (e.draft || !e.handle.is_valid()) continue;
             auto p = e.handle.get_resume_data(lt::torrent_handle::save_info_dict);
@@ -288,6 +348,15 @@ struct Engine {
             // priorities even while asynchronous part-file accounting catches up.
             if(!e.params.file_priorities.empty()) p.file_priorities=e.params.file_priorities;
             writeResume(id,p);
+            auto position=static_cast<int>(e.handle.queue_position());
+            bool const managed=bool(p.flags & lt::torrent_flags::auto_managed);
+            if(position>=0 || managed) queueOrder.emplace_back(position<0?std::numeric_limits<int>::max():position,id,managed);
+        }
+        std::sort(queueOrder.begin(),queueOrder.end());
+        {
+            auto target=path::path(state)/"queue.order", tmp=path::path(state)/"queue.order.tmp";
+            { std::ofstream out(tmp,std::ios::trunc); for(auto const& [position,id,managed]:queueOrder) out<<(managed?'M':'N')<<'\t'<<id<<'\n'; if(!out) throw std::runtime_error("Не удалось сохранить порядок очереди"); }
+            path::rename(tmp,target);
         }
         auto now=std::chrono::steady_clock::now();
         if(now-lastDHTSave>=std::chrono::seconds(15)) {
@@ -323,7 +392,7 @@ static NSDictionary* inventoryJSON(tfnet::Inventory const& inventory) {
 }
 static NSDictionary* routeJSON(Engine& e) {
     std::string status = e.usesSOCKS5 ? "proxy" : tfnet::statusName(e.route.status);
-    return @{@"state":ns(status), @"interfaceName":ns(e.route.name), @"blocked":@(e.route.blocked())};
+    return @{@"state":ns(status), @"interfaceName":ns(e.route.name), @"blocked":@(e.route.blocked()), @"dhtRunning":@(!e.route.blocked() && e.session->is_dht_running())};
 }
 static char *loggedFailure(TFEngine opaque,std::string const& message,std::string const& id={}) {
     if(opaque) static_cast<Engine*>(opaque)->log("error",message,id);
@@ -431,6 +500,17 @@ static std::string normalizedTracker(NSString *input) {
 }
 
 extern "C" {
+TFEngine tf_create_with_workload(const char *state, const char *staging, const char *proxyHost, int proxyPort,
+                                 const char *interfaceName, const char *signature, int interfaceEnabled, int port,
+                                 int downKiB, int upKiB, int downloads, int seeds,
+                                 int dht, int lsd, int mapping, int encryption) {
+    if(port<1024 || port>65535 || (proxyHost && *proxyHost && (interfaceEnabled || proxyPort<1 || proxyPort>65535))) return nullptr;
+    try {
+        tfnet::Guard route;
+        route.selected = interfaceEnabled != 0; route.name = interfaceName?interfaceName:""; route.signature = signature?signature:"";
+        return new Engine(state,staging,proxyHost?proxyHost:"",proxyPort,std::move(route),port,{downKiB,upKiB,downloads,seeds},dht!=0,lsd!=0,mapping!=0,encryption!=0);
+    } catch(...) { return nullptr; }
+}
 TFEngine tf_create(const char *state, const char *staging) { try { return new Engine(state, staging); } catch (...) { return nullptr; } }
 TFEngine tf_create_with_proxy(const char *state, const char *staging, const char *host, int port) {
     if (!host || !*host || port < 1 || port > 65535) return nullptr;
@@ -523,7 +603,9 @@ char *tf_snapshot_scoped(TFEngine opaque, const char *selected) {
                 else phase="downloading";
             }
             double ratio=s.all_time_download>0?double(s.all_time_upload)/s.all_time_download:0;
-            if(!item.draft && !paused && s.is_finished && e.ratioLimit>0 && ratio>=e.ratioLimit) h.pause();
+            if(!item.draft && !paused && s.is_finished && e.ratioLimit>0 && ratio>=e.ratioLimit) {
+                h.unset_flags(lt::torrent_flags::auto_managed); h.pause();
+            }
             NSMutableArray *files=[NSMutableArray array];
             if(ti && (!selected || item.draft || id==selected)) {
                 auto const& f=ti->files();
@@ -543,20 +625,21 @@ char *tf_snapshot_scoped(TFEngine opaque, const char *selected) {
             NSMutableArray *trackers=[NSMutableArray array];
             NSMutableArray *dnsFailedTrackers=[NSMutableArray array];
             NSMutableArray *routeFailedTrackers=[NSMutableArray array];
+            NSMutableArray *trackerObservations=[NSMutableArray array];
             std::set<std::string> seenDNS, seenRoute;
             if(h.is_valid()) for(auto const& t:h.trackers()) {
                 [trackers addObject:ns(t.url)];
+                if((!selected || id==selected) && trackerObservations.count<200) [trackerObservations addObject:@{@"url":ns(t.url), @"state":ns(trackerState(t))}];
                 if(trackerHasFailure(t, isTrackerDNSError) && seenDNS.insert(t.url).second) [dnsFailedTrackers addObject:ns(t.url)];
                 if(trackerHasFailure(t, isTrackerRouteError) && seenRoute.insert(t.url).second) [routeFailedTrackers addObject:ns(t.url)];
             }
             else for(auto const& t:item.params.trackers) [trackers addObject:ns(t)];
-            bool const dhtAvailable=dnsFailedTrackers.count>0 && h.is_valid()
-                && !(s.flags & lt::torrent_flags::disable_dht) && (!ti || !ti->priv())
-                && e.session->is_dht_running();
+            bool const dhtEligible=h.is_valid() && !(s.flags & lt::torrent_flags::disable_dht) && (!ti || !ti->priv());
+            bool const dhtAvailable=dnsFailedTrackers.count>0 && dhtEligible && !e.route.blocked() && e.session->is_dht_running();
             // Discovery precedes the handshake. Keep the inspector's connected
             // peer count separate from the addresses known to this draft.
             bool const hasKnownPeers = item.draft && !ti && (s.list_peers > 0 || s.num_peers > 0);
-            [items addObject:@{@"id":ns(id),@"draft":@(item.draft),@"name":ns(name),@"phase":ns(phase),@"hasMetadata":@(ti!=nullptr),@"hasKnownPeers":@(hasKnownPeers),@"size":@(ti?ti->total_size():0),@"wanted":@(s.total_wanted),@"done":@(s.total_wanted_done),@"downloadRate":@(e.route.blocked()?0:s.download_payload_rate),@"uploadRate":@(e.route.blocked()?0:s.upload_payload_rate),@"downloaded":@(s.all_time_download),@"uploaded":@(s.all_time_upload),@"peers":@(s.num_peers),@"seeds":@(s.num_seeds),@"ratio":@(ratio),@"destination":ns(s.save_path),@"error":ns(s.errc?s.errc.message():""),@"hash":ns(hashOf(h.is_valid()?h.info_hashes():item.params.ti->info_hashes())),@"files":files,@"trackers":trackers,@"dnsFailedTrackers":dnsFailedTrackers,@"routeFailedTrackers":routeFailedTrackers,@"networkPaused":@(e.route.blocked() && !paused && (h.is_valid())),@"dhtAvailable":@(dhtAvailable)}];
+            [items addObject:@{@"id":ns(id),@"draft":@(item.draft),@"name":ns(name),@"phase":ns(phase),@"hasMetadata":@(ti!=nullptr),@"hasKnownPeers":@(hasKnownPeers),@"size":@(ti?ti->total_size():0),@"wanted":@(s.total_wanted),@"done":@(s.total_wanted_done),@"downloadRate":@(e.route.blocked()?0:s.download_payload_rate),@"uploadRate":@(e.route.blocked()?0:s.upload_payload_rate),@"downloaded":@(s.all_time_download),@"uploaded":@(s.all_time_upload),@"peers":@(s.num_peers),@"seeds":@(s.num_seeds),@"ratio":@(ratio),@"destination":ns(s.save_path),@"error":ns(s.errc?s.errc.message():""),@"hash":ns(hashOf(h.is_valid()?h.info_hashes():item.params.ti->info_hashes())),@"files":files,@"trackers":trackers,@"dnsFailedTrackers":dnsFailedTrackers,@"routeFailedTrackers":routeFailedTrackers,@"networkPaused":@(e.route.blocked() && (!paused || bool(s.flags & lt::torrent_flags::auto_managed)) && (h.is_valid())),@"dhtAvailable":@(dhtAvailable),@"dhtEligible":@(dhtEligible),@"trackerObservations":trackerObservations,@"autoManaged":@(!item.draft && h.is_valid() && bool(s.flags & lt::torrent_flags::auto_managed)),@"queuePosition":@(h.is_valid()?int(s.queue_position):-1)}];
         }
         return json(@{@"ok":@YES,@"items":items,@"network":routeJSON(e)});
     } catch(std::exception const& ex) { return loggedFailure(opaque,ex.what()); } }
@@ -569,6 +652,8 @@ char *tf_commit_with_names(TFEngine opaque,const char *id,const char *destinatio
     @autoreleasepool { try {
         auto& e=engine(opaque); auto& item=entry(e,id);
         if(!item.draft) return loggedFailure(opaque,"Задача уже добавлена");
+        if(start<0||start>2) return loggedFailure(opaque,"Неверный режим запуска");
+        bool const queued=start==2;
         auto ti=metadata(item); if(!ti) return loggedFailure(opaque,"Дождитесь списка файлов magnet-ссылки");
         std::vector<lt::download_priority_t> priorities; validatePriorities(*ti,values,count,priorities);
         path::path dest(destination);
@@ -603,12 +688,14 @@ char *tf_commit_with_names(TFEngine opaque,const char *id,const char *destinatio
                 auto committed=handle.get_resume_data(lt::torrent_handle::save_info_dict);
                 committed.file_priorities=priorities;
                 committed.flags &= ~(lt::torrent_flags::upload_mode|lt::torrent_flags::default_dont_download|lt::torrent_flags::auto_managed);
-                if(start) committed.flags &= ~lt::torrent_flags::paused; else committed.flags |= lt::torrent_flags::paused;
-                if(!start) handle.pause();
+                if(start==1) committed.flags &= ~lt::torrent_flags::paused; else committed.flags |= lt::torrent_flags::paused;
+                if(queued) committed.flags |= lt::torrent_flags::auto_managed;
+                if(start!=1) handle.pause();
                 handle.unset_flags(lt::torrent_flags::upload_mode | lt::torrent_flags::default_dont_download | lt::torrent_flags::auto_managed);
-                if(start) handle.resume();
+                if(queued) handle.set_flags(lt::torrent_flags::auto_managed);
+                else if(start==1) handle.resume();
                 item.params=std::move(committed); item.draft=false;
-                e.log("info",start?"Magnet подтверждён: загрузка начата, найденные пиры сохранены":"Magnet подтверждён: добавлено на паузе",item.id);
+                e.log("info",queued?"Загрузка передана в очередь":start==1?"Magnet подтверждён: загрузка начата, найденные пиры сохранены":"Magnet подтверждён: добавлено на паузе",item.id);
             } catch(...) {
                 if(item.draft) {
                     // A failed preflight must leave a reusable metadata-only draft.
@@ -632,11 +719,12 @@ char *tf_commit_with_names(TFEngine opaque,const char *id,const char *destinatio
             p.ti=std::make_shared<lt::torrent_info>(*ti);p.save_path=dest.string();p.file_priorities=priorities;p.renamed_files=renames;
             p.flags &= ~(lt::torrent_flags::auto_managed | lt::torrent_flags::upload_mode | lt::torrent_flags::default_dont_download);
             p.flags |= lt::torrent_flags::paused | lt::torrent_flags::duplicate_is_error;
+            if(queued) p.flags |= lt::torrent_flags::auto_managed;
             lt::error_code ec;auto handle=e.session->add_torrent(p,ec);
             if(ec) return loggedFailure(opaque,ec.message(),item.id);
             item.handle=handle;item.params=std::move(p);item.draft=false;
-            if(start) handle.resume();
-            e.log("info",start?"Загрузка подтверждена и запущена":"Загрузка добавлена на паузе",item.id);
+            if(start==1) handle.resume();
+            e.log("info",queued?"Загрузка передана в очередь":start==1?"Загрузка подтверждена и запущена":"Загрузка добавлена на паузе",item.id);
         }
         if(renames!=originalRenames) e.log("info","Применены пользовательские имена файлов до начала загрузки",item.id);
         try {e.save();}catch(std::exception const& ex){e.log("warning",std::string("Загрузка добавлена, но состояние пока не сохранено: ")+ex.what(),item.id);}
@@ -683,11 +771,32 @@ char *tf_command(TFEngine opaque,const char *id,const char *command) {
             e.entries.erase(id); return ok();
         }
         if(item.draft || !item.handle.is_valid()) return loggedFailure(opaque,"Сначала подтвердите выбор файлов");
-        if(cmd=="pause") item.handle.pause();
-        else if(cmd=="resume") item.handle.resume();
-        else if(cmd=="verify") item.handle.force_recheck();
-        else return loggedFailure(opaque,"Неизвестная команда");
-        e.log("info",cmd=="pause"?"Загрузка приостановлена":cmd=="resume"?"Загрузка возобновлена":"Запущена проверка файлов",item.id);
+        std::string message;
+        if(cmd=="pause") { item.handle.unset_flags(lt::torrent_flags::auto_managed); item.handle.pause(); message="Загрузка приостановлена"; }
+        else if(cmd=="resume") { item.handle.unset_flags(lt::torrent_flags::auto_managed); item.handle.resume(); message="Загрузка возобновлена"; }
+        else if(cmd=="verify") { item.handle.force_recheck(); message="Запущена проверка файлов"; }
+        else if(cmd=="enqueue") {
+            // Enqueue is a separate explicit choice, never applied to a draft.
+            item.handle.set_flags(lt::torrent_flags::auto_managed);
+            message="Загрузка передана в очередь";
+        } else if(cmd=="queue-up" || cmd=="queue-down" || cmd=="queue-top" || cmd=="queue-bottom") {
+            auto current=item.handle.status(); auto position=int(current.queue_position);
+            if(!(current.flags & lt::torrent_flags::auto_managed) || position<0) return loggedFailure(opaque,"Загрузка не в очереди скачивания",item.id);
+            std::vector<int> managed;
+            for(auto const& [otherID,other]:e.entries) if(!other.draft && other.handle.is_valid() && otherID!=item.id) {
+                auto s=other.handle.status(); auto p=int(s.queue_position);
+                if(p>=0 && bool(s.flags & lt::torrent_flags::auto_managed)) managed.push_back(p);
+            }
+            std::sort(managed.begin(),managed.end());
+            int target=position;
+            if(cmd=="queue-up") {auto i=std::lower_bound(managed.begin(),managed.end(),position);if(i!=managed.begin())target=*std::prev(i);}
+            if(cmd=="queue-down") {auto i=std::upper_bound(managed.begin(),managed.end(),position);if(i!=managed.end())target=*i;}
+            if(cmd=="queue-top" && !managed.empty()) target=std::min(position,managed.front());
+            if(cmd=="queue-bottom" && !managed.empty()) target=std::max(position,managed.back());
+            if(target!=position) item.handle.queue_position_set(lt::queue_position_t(target));
+            message="Порядок очереди изменён";
+        } else return loggedFailure(opaque,"Неизвестная команда");
+        e.log("info",message,item.id);
         e.save(); return ok();
     } catch(std::exception const& ex) { return loggedFailure(opaque,ex.what()); } }
 }
@@ -764,8 +873,7 @@ char *tf_configure(TFEngine opaque,const char *input) {
         lt::settings_pack p;
         bool alt=[d[@"alternate"] boolValue];
         int down=[d[alt?@"altDown":@"downLimit"] intValue], up=[d[alt?@"altUp":@"upLimit"] intValue];
-        p.set_int(lt::settings_pack::download_rate_limit,std::max(0,down)*1024);
-        p.set_int(lt::settings_pack::upload_rate_limit,std::max(0,up)*1024);
+        applyWorkload(p,{down,up,d[@"queueDownloads"]?[d[@"queueDownloads"] intValue]:3,d[@"queueSeeds"]?[d[@"queueSeeds"] intValue]:5});
         p.set_int(lt::settings_pack::connections_limit,std::max(20,[d[@"connections"] intValue]));
         p.set_bool(lt::settings_pack::enable_dht,!e.usesSOCKS5 && [d[@"dht"] boolValue]);
         p.set_bool(lt::settings_pack::enable_lsd,!e.usesSOCKS5 && [d[@"lsd"] boolValue]);

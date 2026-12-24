@@ -51,6 +51,13 @@ struct Transfer: Decodable, Identifiable, Sendable, Equatable {
     var dhtAvailable: Bool? = nil
     var routeFailedTrackers: [String]? = nil
     var networkPaused: Bool? = nil
+    var autoManaged: Bool? = nil
+    var queuePosition: Int? = nil
+    var trackerObservations: [TrackerObservation]? = nil
+    var dhtEligible: Bool? = nil
+    var managed: Bool { autoManaged == true }
+    var waitingInQueue: Bool { managed && phase == "paused" }
+    var queueOrder: Int? { guard managed, let queuePosition, queuePosition >= 0 else { return nil }; return queuePosition }
     var hasTrackerRouteWarning: Bool {
         phase == "downloading" && networkPaused != true && downloadRate == 0 && peers == 0 &&
             !(routeFailedTrackers?.isEmpty ?? true)
@@ -60,7 +67,7 @@ struct Transfer: Decodable, Identifiable, Sendable, Equatable {
     }
     var displayName: String { draft && !hasMetadata && name == "Magnet · получение метаданных" ? L10n.text(name) : name }
     var progress: Double { wanted > 0 ? min(1, Double(done) / Double(wanted)) : 0 }
-    var paused: Bool { phase == "paused" }
+    var paused: Bool { phase == "paused" && !managed }
     var complete: Bool { wanted > 0 && done >= wanted }
     var status: String {
         if networkPaused == true && !paused && phase != "error" { return L10n.text("Ожидание сетевого интерфейса") }
@@ -70,7 +77,7 @@ struct Transfer: Decodable, Identifiable, Sendable, Equatable {
         switch phase {
         case "metadata": L10n.text("Получение списка файлов…")
         case "ready": L10n.text("Готово к добавлению")
-        case "paused": L10n.text("Приостановлено")
+        case "paused": managed ? L10n.text("Ожидает в очереди") : L10n.text("Приостановлено")
         case "checking": L10n.text("Проверка файлов…")
         case "seeding": L10n.text("Раздаётся")
         case "error": L10n.message(error)
@@ -119,6 +126,7 @@ struct NetworkStatus: Decodable, Equatable, Sendable {
     let state: String
     let interfaceName: String
     let blocked: Bool
+    var dhtRunning: Bool? = nil
     static let starting = Self(state: "starting", interfaceName: "", blocked: false)
     var label: String {
         switch state {
@@ -223,6 +231,9 @@ struct Preferences: Codable, Equatable, Sendable {
     var altDown = 1024
     var altUp = 128
     var ratioLimit = 0.0
+    var bandwidthSchedule = BandwidthSchedule()
+    var queueDownloads = 3
+    var queueSeeds = 5
     var connections = 400
     var socks5Proxy = SOCKS5Proxy()
     var interfaceProfile = InterfaceProfile()
@@ -233,10 +244,14 @@ struct Preferences: Codable, Equatable, Sendable {
     var requireEncryption = false
     var preventSleepWhileDownloading = true
 
+    var startupDownLimit: Int { min(1_000_000, max(0, alternate || bandwidthSchedule.isActive() ? altDown : downLimit)) }
+    var startupUpLimit: Int { min(1_000_000, max(0, alternate || bandwidthSchedule.isActive() ? altUp : upLimit)) }
+
     init() {}
     private enum CodingKeys: String, CodingKey {
         case downloadPath, startImmediately, appearance, language, filterFont, confirmRemove
         case downLimit, upLimit, alternate, altDown, altUp, ratioLimit, connections
+        case bandwidthSchedule, queueDownloads, queueSeeds
         case dht, lsd, portMapping, port, requireEncryption, preventSleepWhileDownloading, socks5Proxy, interfaceProfile
     }
     // New settings must not reset existing preferences.v1 records when their key is absent.
@@ -255,6 +270,9 @@ struct Preferences: Codable, Equatable, Sendable {
         altDown = try c.decodeIfPresent(Int.self, forKey: .altDown) ?? altDown
         altUp = try c.decodeIfPresent(Int.self, forKey: .altUp) ?? altUp
         ratioLimit = try c.decodeIfPresent(Double.self, forKey: .ratioLimit) ?? ratioLimit
+        bandwidthSchedule = (try? c.decodeIfPresent(BandwidthSchedule.self, forKey: .bandwidthSchedule)) ?? bandwidthSchedule
+        queueDownloads = min(50, max(1, (try? c.decodeIfPresent(Int.self, forKey: .queueDownloads)) ?? queueDownloads))
+        queueSeeds = min(50, max(1, (try? c.decodeIfPresent(Int.self, forKey: .queueSeeds)) ?? queueSeeds))
         connections = try c.decodeIfPresent(Int.self, forKey: .connections) ?? connections
         if c.contains(.socks5Proxy) {
             // A corrupted saved proxy record must not silently switch to a direct session.

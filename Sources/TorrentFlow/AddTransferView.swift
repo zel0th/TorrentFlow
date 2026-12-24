@@ -6,7 +6,7 @@ struct AddTransferView: View {
     @ObservedObject var store: AppStore
     @ViewState private var path = ""
     @ViewState private var priorities: [Int: Int] = [:]
-    @ViewState private var start = true
+    @ViewState private var startMode = 1 // 0 manual pause, 1 manual run, 2 managed queue
     @ViewState private var free: Int64?
     @ViewState private var search = ""
     @ViewState private var names: [Int: String] = [:]
@@ -122,7 +122,11 @@ struct AddTransferView: View {
                             .font(.system(size: 12)).foregroundStyle(enoughSpace ? Color.secondary : .red)
                     }
                     Spacer()
-                    Toggle(L10n.text("Начать загрузку сразу"), isOn: $start).toggleStyle(.checkbox)
+                    Picker(L10n.text("После добавления"), selection: $startMode) {
+                        Text(L10n.text("Начать загрузку сразу")).tag(1)
+                        Text(L10n.text("Добавить на паузе")).tag(0)
+                        Text(L10n.text("Поставить в очередь")).tag(2)
+                    }.frame(width: 350)
                 }
                 if !enoughSpace {
                     Text(L10n.text("Для полной загрузки может не хватить места. Существующие файлы будут проверены; при нехватке места задача остановится с ошибкой."))
@@ -151,14 +155,15 @@ struct AddTransferView: View {
                 Text(L10n.text("Карандаш рядом с файлом позволяет изменить его имя.")).font(.system(size: 12)).foregroundStyle(.secondary)
                 Spacer()
                 Button(L10n.text("Отмена")) { store.finishDraft(cancel: true) }.keyboardShortcut(.cancelAction).disabled(store.busy)
-                Button(start ? L10n.text("Начать загрузку") : L10n.text("Добавить на паузе")) {
+                Button(startMode == 2 ? L10n.text("Поставить в очередь") : startMode == 1 ? L10n.text("Начать загрузку") : L10n.text("Добавить на паузе")) {
                     let values = files.map { Int32($0.selectable ? (priorities[$0.index] ?? 4) : 0) }
                     let chosenNames = names
                     let chosenPath = path
-                    let chosenStart = start
+                    let chosenStart = startMode == 1
+                    let chosenQueue = startMode == 2
                     submissionError = nil
                     Task {
-                        let succeeded = await store.commit(path: chosenPath, priorities: values, start: chosenStart, names: chosenNames)
+                        let succeeded = await store.commit(path: chosenPath, priorities: values, start: chosenStart, names: chosenNames, queued: chosenQueue)
                         if !succeeded {
                             // Keep commit errors in this sheet; a parent alert may be behind the modal.
                             submissionError = store.editorError ?? L10n.text("Не удалось добавить загрузку. Проверьте папку и имена файлов.")
@@ -168,7 +173,7 @@ struct AddTransferView: View {
                     .disabled(!hasMetadata || selected.isEmpty || path.isEmpty || issue != nil || store.busy)
             }.padding(20).flowChrome()
         }.frame(width: 900, height: 680)
-        .onAppear { path = store.preferences.downloadPath; start = store.preferences.startImmediately; initialize(); updateSpace() }
+        .onAppear { path = store.preferences.downloadPath; startMode = store.preferences.startImmediately ? 1 : 0; initialize(); updateSpace() }
         .onChange(of: files.count) { initialize() }
         .onChange(of: names) { submissionError = nil }
         .onChange(of: path) { submissionError = nil }
