@@ -17,7 +17,7 @@ for source in "$ROOT/Sources/TorrentFlow/"*.swift; do
 done
 swiftc -swift-version 6 -parse-as-library -O -target arm64-apple-macos27.0 -module-cache-path "$OUT/swift" -I "$OUT/module" \
  "${SOURCES[@]}" "$ROOT/Tests/RenderUI.swift" "$OUT/TorrentBridge.o" -L"$ROOT/Vendor/lib" \
- -ltorrent-rasterbar -lssl -lcrypto -lc++ -framework Foundation -framework Security -framework SystemConfiguration -framework AppKit -framework SwiftUI -framework IOKit \
+ -ltorrent-rasterbar -lssl -lcrypto -lc++ -framework Foundation -framework Security -framework SystemConfiguration -framework AppKit -framework SwiftUI -framework IOKit -framework WebKit -framework Network \
  -o "$APP/Contents/MacOS/TorrentFlowRender"
 python3 - "$ROOT/Info.plist" "$APP/Contents/Info.plist" <<'PY'
 import plistlib,sys,uuid

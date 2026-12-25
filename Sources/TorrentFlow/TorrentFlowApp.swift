@@ -56,5 +56,7 @@ import AppKit
                 .tint(FlowStyle.accent).environment(\.locale, L10n.locale)
         }.defaultSize(width: 1050, height: 760)
         Settings { SettingsView(store: store).tint(FlowStyle.accent).environment(\.locale, L10n.locale) }
+            .defaultSize(width: SettingsWindowLayout.defaultWidth, height: SettingsWindowLayout.defaultHeight)
+            .windowResizability(.contentMinSize)
     }
 }

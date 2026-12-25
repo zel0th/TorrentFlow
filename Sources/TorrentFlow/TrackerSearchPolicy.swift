@@ -193,6 +193,35 @@ struct TrackerPage: Decodable, Sendable {
         }
     }
 }
+/// Selection is anchored to a visible result's URL, not a row number. Replacing
+/// a page or filter invalidates callbacks from the old table. This value never
+/// initiates a metadata download; its only possible output is a topic page URL.
+struct TrackerResultSelection: Equatable, Sendable {
+    private(set) var id: TrackerResult.ID?
+    private(set) var revision = UUID()
+
+    mutating func refresh(keeping rows: [TrackerResult] = []) {
+        revision = UUID()
+        if let id, !rows.contains(where: { $0.id == id }) { self.id = nil }
+    }
+
+    mutating func select(_ candidate: TrackerResult.ID?, revision expected: UUID,
+                         visible rows: [TrackerResult], blocked: Bool) -> URL? {
+        guard expected == revision, !blocked else { return nil }
+        guard let candidate else { id = nil; return nil }
+        guard candidate != id, let row = rows.first(where: { $0.id == candidate })?.sanitized(),
+              let topic = TrackerSearchPolicy.topicID(row.topicURL, path: "/forum/viewtopic.php") else { return nil }
+        var canonical = URLComponents()
+        canonical.scheme = "https"
+        canonical.host = TrackerSearchPolicy.forumHost
+        canonical.path = "/forum/viewtopic.php"
+        canonical.queryItems = [URLQueryItem(name: "t", value: topic)]
+        guard let url = canonical.url else { return nil }
+        id = candidate
+        return url
+    }
+}
+
 struct TrackerFilters: Sendable {
     var title = ""
     var minBytes: Int64 = 0

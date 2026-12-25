@@ -544,3 +544,6 @@
 "Только очередь" = "Queue only";
 
 "Очередь не подтверждена; задача восстановлена на паузе" = "Queue membership is unconfirmed; transfer restored on manual pause";
+
+"Выберите строку, чтобы открыть описание внизу" = "Select a row to open its details below";
+"Открываем описание…" = "Opening topic…";

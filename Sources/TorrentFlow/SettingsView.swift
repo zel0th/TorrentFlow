@@ -1,5 +1,14 @@
 import SwiftUI
 
+/// Sizes in macOS points. The scene and its content share these constraints.
+enum SettingsWindowLayout {
+    static let defaultWidth: CGFloat = 1060
+    static let defaultHeight: CGFloat = 780
+    static let minimumWidth: CGFloat = 720
+    static let minimumHeight: CGFloat = 480
+    static let networkColumnsWidth: CGFloat = 940 // viewport, before page padding
+}
+
 struct SettingsView: View {
     @ObservedObject var store: AppStore
     @ViewState private var selectedTab: Int
@@ -14,18 +23,31 @@ struct SettingsView: View {
                 Text(L10n.text("Загрузки")).tag(1)
                 Text(L10n.text("Скорость")).tag(2)
                 Text(L10n.text("Сеть")).tag(3)
-            }.pickerStyle(.segmented).labelsHidden().frame(width: 520).padding(.top, 8)
-            Group {
-                switch selectedTab {
-                case 1: downloads
-                case 2: speed
-                case 3: network
-                default: general
-                }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        }.padding(16).frame(width: 720, height: 520)
+            }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 620).padding(.top, 8)
+            GeometryReader { viewport in
+                // A single, stable viewport keeps tabs and controls accessible at
+                // smaller sizes. No scrolling is needed when the page fits.
+                ScrollView(.vertical) {
+                    page(wideNetwork: viewport.size.width >= SettingsWindowLayout.networkColumnsWidth)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .frame(minHeight: viewport.size.height, alignment: .topLeading)
+                }.scrollBounceBehavior(.basedOnSize)
+            }
+        }.padding(16)
+            .frame(minWidth: SettingsWindowLayout.minimumWidth,
+                   idealWidth: SettingsWindowLayout.defaultWidth, maxWidth: .infinity,
+                   minHeight: SettingsWindowLayout.minimumHeight,
+                   idealHeight: SettingsWindowLayout.defaultHeight, maxHeight: .infinity)
             .environment(\.locale, L10n.locale)
             .preferredColorScheme(store.preferences.appearance == "light" ? .light : store.preferences.appearance == "dark" ? .dark : nil)
+    }
+    @ViewBuilder private func page(wideNetwork: Bool) -> some View {
+        switch selectedTab {
+        case 1: downloads
+        case 2: speed
+        case 3: network(wide: wideNetwork)
+        default: general
+        }
     }
     private var general: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -49,12 +71,11 @@ struct SettingsView: View {
             Link(L10n.text("Открыть выпуски на GitHub"), destination: URL(string: "https://github.com/zel0th/TorrentFlow/releases")!)
             Text(L10n.text("Обновления проверяются вручную на странице выпусков. Приложение не загружает и не устанавливает их самостоятельно."))
                 .font(.caption).foregroundStyle(.secondary)
-            Spacer()
-            HStack { Text("TorrentFlow \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.9")"); Spacer(); Text("libtorrent \(TorrentEngine.version)") }.font(.caption).foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            HStack { Text("TorrentFlow \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.10")"); Spacer(); Text("libtorrent \(TorrentEngine.version)") }.font(.caption).foregroundStyle(.secondary)
         }.padding(18)
     }
     private var downloads: some View {
-        ScrollView {
         VStack(alignment: .leading, spacing: 14) {
             PanelTitle(title: L10n.text("Загрузки"), subtitle: L10n.text("Место сохранения и запуск новых задач"))
             GroupBox(L10n.text("Папка по умолчанию")) {
@@ -81,12 +102,9 @@ struct SettingsView: View {
                 }.padding(12)
             }
             Text(L10n.text("Задачи и их прогресс сохраняются автоматически. Удаление из списка сохраняет файлы на диске.")).font(.callout).foregroundStyle(.secondary)
-            Spacer()
         }.padding(18)
-        }
     }
     private var speed: some View {
-        ScrollView {
         VStack(alignment: .leading, spacing: 16) {
             PanelTitle(title: L10n.text("Скорость"), subtitle: L10n.text("Лимиты в КиБ/с · 0 — без ограничения"))
             GroupBox(L10n.text("Обычный режим")) {
@@ -122,9 +140,7 @@ struct SettingsView: View {
                 TextField("0", value: Binding(get: { store.preferences.ratioLimit }, set: { store.preferences.ratioLimit = min(1000, max(0, $0)) }), format: .number).frame(width: 70).textFieldStyle(.roundedBorder)
                 Text(L10n.text("0 — без ограничения")).font(.caption).foregroundStyle(.secondary)
             }
-            Spacer()
         }.padding(18)
-        }
     }
     private func scheduleTime(_ title: String, minute: Binding<Int>) -> some View {
         let safeValue = min(1439, max(0, minute.wrappedValue))
@@ -137,33 +153,38 @@ struct SettingsView: View {
             Picker(L10n.text("Минуты"), selection: remainder) { ForEach(0..<60) { Text(String(format: "%02d", $0)).tag($0) } }.labelsHidden().frame(width: 65).accessibilityLabel(L10n.text("Минуты"))
         }.accessibilityElement(children: .contain).accessibilityLabel(title + " " + String(format: "%02d:%02d", safeValue / 60, safeValue % 60))
     }
-    private var network: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 13) {
-                PanelTitle(title: L10n.text("Сеть"), subtitle: L10n.text("Подключения к пирам и входящий порт"))
-                GroupBox {
-                    Grid(alignment: .leading, horizontalSpacing: 22, verticalSpacing: 14) {
-                        GridRow { Text(L10n.text("Входящий порт")); TextField("51413", value: bounded($store.preferences.port, 1024...65535), format: .number.grouping(.never)).frame(width: 100).textFieldStyle(.roundedBorder).disabled(store.engine.startupProxy.enabled) }
-                        GridRow { Text(L10n.text("Максимум соединений")); TextField("400", value: bounded($store.preferences.connections, 20...5000), format: .number.grouping(.never)).frame(width: 100).textFieldStyle(.roundedBorder) }
-                    }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                }
-                VStack(alignment: .leading, spacing: 9) {
-                    Toggle(L10n.text("Автоматическая переадресация порта · UPnP / NAT-PMP"), isOn: $store.preferences.portMapping)
+    private func network(wide: Bool) -> some View {
+        // AnyLayout preserves the two existing cards and their editing state
+        // while the window crosses the two-column threshold.
+        let profiles = wide
+            ? AnyLayout(HStackLayout(alignment: .top, spacing: 14))
+            : AnyLayout(VStackLayout(alignment: .leading, spacing: 13))
+        return VStack(alignment: .leading, spacing: 13) {
+            PanelTitle(title: L10n.text("Сеть"), subtitle: L10n.text("Подключения к пирам и входящий порт"))
+            GroupBox {
+                Grid(alignment: .leading, horizontalSpacing: 22, verticalSpacing: 14) {
+                    GridRow { Text(L10n.text("Входящий порт")); TextField("51413", value: bounded($store.preferences.port, 1024...65535), format: .number.grouping(.never)).frame(width: 100).textFieldStyle(.roundedBorder).disabled(store.engine.startupProxy.enabled) }
+                    GridRow { Text(L10n.text("Максимум соединений")); TextField("400", value: bounded($store.preferences.connections, 20...5000), format: .number.grouping(.never)).frame(width: 100).textFieldStyle(.roundedBorder) }
+                }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            VStack(alignment: .leading, spacing: 9) {
+                Toggle(L10n.text("Автоматическая переадресация порта · UPnP / NAT-PMP"), isOn: $store.preferences.portMapping)
+                    .disabled(store.engine.startupProxy.enabled || store.engine.startupInterface.enabled)
+                HStack(spacing: 35) {
+                    Toggle(L10n.text("Поиск пиров через DHT"), isOn: $store.preferences.dht)
+                        .disabled(store.engine.startupProxy.enabled || store.networkStatus.blocked)
+                    Toggle(L10n.text("Локальные пиры · LSD"), isOn: $store.preferences.lsd)
                         .disabled(store.engine.startupProxy.enabled || store.engine.startupInterface.enabled)
-                    HStack(spacing: 35) {
-                        Toggle(L10n.text("Поиск пиров через DHT"), isOn: $store.preferences.dht)
-                            .disabled(store.engine.startupProxy.enabled || store.networkStatus.blocked)
-                        Toggle(L10n.text("Локальные пиры · LSD"), isOn: $store.preferences.lsd)
-                            .disabled(store.engine.startupProxy.enabled || store.engine.startupInterface.enabled)
-                    }
                 }
-                Toggle(L10n.text("Требовать шифрование соединений с пирами"), isOn: $store.preferences.requireEncryption)
-                Text(L10n.text("По умолчанию шифрование предпочтительно. Требование шифрования может уменьшить число доступных пиров. Обмен пирами PEX включён.")).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                interfaceSettings
-                socks5Settings
-            }.padding(18)
-            .task { await store.refreshInterfaces() }
-        }
+            }
+            Toggle(L10n.text("Требовать шифрование соединений с пирами"), isOn: $store.preferences.requireEncryption)
+            Text(L10n.text("По умолчанию шифрование предпочтительно. Требование шифрования может уменьшить число доступных пиров. Обмен пирами PEX включён.")).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            profiles {
+                interfaceSettings.frame(maxWidth: .infinity, alignment: .topLeading)
+                socks5Settings.frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+        }.padding(18)
+        .task { await store.refreshInterfaces() }
     }
     private var interfaceSettings: some View {
         let saved = store.preferences.interfaceProfile
@@ -194,7 +215,8 @@ struct SettingsView: View {
                     Text(L10n.text("Интерфейсы не удалось проверить")).font(.caption).foregroundStyle(.secondary)
                 }
                 if saved.enabled {
-                    HStack {
+                    // Full labels remain readable even when this card shares a row.
+                    VStack(alignment: .leading, spacing: 6) {
                         Button(L10n.text("Подтвердить текущий адрес интерфейса")) {
                             let name = saved.name
                             Task {

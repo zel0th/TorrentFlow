@@ -1,0 +1,65 @@
+name: TorrentFlow resizable settings and tracker topic selection
+on:
+  push:
+    branches: [codex/settings-resize-0.2.10]
+permissions:
+  contents: read
+concurrency:
+  group: torrentflow-settings-resize-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  macos:
+    if: github.repository == 'zel0th/TorrentFlow' && github.ref == 'refs/heads/codex/settings-resize-0.2.10'
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - name: Confirm GitHub-hosted Apple Silicon runner
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = macOS
+          test "$RUNNER_ARCH" = ARM64
+          test "$(uname -m)" = arm64
+          sw_vers
+          xcodebuild -version
+          swift --version
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          uname -m
+          sw_vers
+          xcodebuild -version
+      - name: Build TorrentFlow (arm64)
+        run: bash Scripts/build-app.sh
+      - name: Localizations and selection
+        run: |
+          bash Scripts/test-localization.sh
+          bash Scripts/test-selection.sh
+          bash Scripts/test-network-profile.sh
+          bash Scripts/test-tracker-search.sh
+          bash Scripts/test-power.sh
+          bash Scripts/test-workload.sh
+      - name: Render and resize settings in both languages
+        run: TORRENTFLOW_SETTINGS_ONLY=1 bash Scripts/test-ui-render.sh
+      - name: Engine and magnet discovery
+        run: |
+          bash Scripts/test-engine.sh
+          bash Scripts/test-magnet-discovery.sh
+      - name: Rename and file safety
+        run: bash Scripts/test-rename.sh
+      - name: Verify the signed app archive
+        run: |
+          codesign --verify --deep --strict build/TorrentFlow.app
+          cd build/releases
+          shasum -a 256 -c SHA256SUMS.txt
+      - name: Save tested app preview
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: TorrentFlow-0.2.10-preview-arm64
+          path: build/releases/
+          if-no-files-found: error
+          retention-days: 7

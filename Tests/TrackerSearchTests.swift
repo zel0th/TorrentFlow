@@ -232,6 +232,46 @@ import AppKit
               "missing size last in both directions, equal bytes remain stable")
         let filtered = rows.filter { filters.accepts($0, now: Date(timeIntervalSince1970: 1797964800)) }
         check(Comparator.sorted(filtered, by: [.init(column: .size)]) == [rows[0]], "sorting does not reintroduce filtered rows")
+        // A native row selection opens the canonical topic, never dl.php. The
+        // same visible identity survives sorting; old callback revisions do not.
+        var selection = TrackerResultSelection()
+        let revision = selection.revision
+        let requested = selection.select(rows[0].id, revision: revision, visible: rows, blocked: false)
+        check(requested?.path == "/forum/viewtopic.php" && requested.flatMap { policy.topicID($0, path: "/forum/viewtopic.php") } == policy.topicID(rows[0].id, path: "/forum/viewtopic.php") &&
+              requested.map { !policy.allowsTorrent($0) } == true && selection.id == rows[0].id,
+              "single selection opens the exact canonical topic, not metadata")
+        let reversed = Comparator.sorted(rows, by: [.init(column: .size, order: .forward)])
+        check(selection.select(rows[0].id, revision: revision, visible: reversed, blocked: false) == nil && selection.id == rows[0].id,
+              "sorting preserves selection without a second navigation")
+        let secondTopic = selection.select(rows[1].id, revision: revision, visible: reversed, blocked: false)
+        check(secondTopic?.path == "/forum/viewtopic.php" && secondTopic.flatMap { policy.topicID($0, path: "/forum/viewtopic.php") } == policy.topicID(rows[1].id, path: "/forum/viewtopic.php") && selection.id == rows[1].id,
+              "select by identity after sorting even when no download link exists")
+        check(selection.select(rows[2].id, revision: revision, visible: rows, blocked: true) == nil && selection.id == rows[1].id,
+              "pending navigation, download or cleanup cannot change selection")
+        selection.refresh(keeping: filtered)
+        check(selection.id == nil && selection.revision != revision &&
+              selection.select(rows[0].id, revision: revision, visible: filtered, blocked: false) == nil,
+              "filter hides selection; delayed callback cannot open a different row")
+        let filterRevision = selection.revision
+        check(selection.select(rows[1].id, revision: filterRevision, visible: filtered, blocked: false) == nil && selection.id == nil,
+              "filtered-out row cannot open")
+        check(selection.select(rows[0].id, revision: filterRevision, visible: filtered, blocked: false) != nil,
+              "current still-visible row remains selectable")
+        selection.refresh(keeping: rows)
+        check(selection.id == rows[0].id && selection.revision != filterRevision,
+              "filter retaining row keeps only its highlight without loading")
+        let visibleRevision = selection.revision
+        selection.refresh() // result page replaced, route changed or request cancelled
+        check(selection.id == nil && selection.select(rows[0].id, revision: visibleRevision, visible: rows, blocked: false) == nil,
+              "new page or cancellation invalidates late callbacks even with recurring ID")
+        let pageRevision = selection.revision
+        check(selection.select(url("https://rutracker.org/forum/dl.php?t=42"), revision: pageRevision, visible: rows, blocked: false) == nil,
+              "metadata link cannot be treated as a selectable topic")
+        check(selection.select(nil, revision: pageRevision, visible: rows, blocked: false) == nil && selection.id == nil,
+              "deselecting never navigates")
+        let foreignResult = TrackerResult(title: "Fake", topicURL: url("https://evil.invalid/forum/viewtopic.php?t=42"), downloadURL: nil, sizeBytes: nil, seeds: nil, leeches: nil, dateEpoch: nil)
+        check(selection.select(foreignResult.id, revision: pageRevision, visible: [foreignResult], blocked: false) == nil && selection.id == nil,
+              "row selection rejects foreign result even if given by incorrect UI state")
         let signIn = try await parse("login")
         let captcha = try await parse("challenge")
         let empty = try await parse("empty")

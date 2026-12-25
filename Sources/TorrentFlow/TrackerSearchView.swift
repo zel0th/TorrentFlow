@@ -103,6 +103,10 @@ struct TrackerSearchView: View {
             }
             HStack {
                 Text(L10n.format("На этой странице: %lld", Int64(model.results.count))).foregroundStyle(.secondary)
+                if !model.results.isEmpty {
+                    Text(L10n.text("Выберите строку, чтобы открыть описание внизу"))
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button(L10n.text("Предыдущая страница")) { if let url = model.previous { model.paginate(url) } }
                     .disabled(model.previous == nil || model.busy || model.downloading)
@@ -116,7 +120,11 @@ struct TrackerSearchView: View {
                     Text(L10n.text("Введите запрос или воспользуйтесь страницей трекера ниже."))
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                Table(model.results, sortOrder: $model.sortOrder) {
+                let revision = model.resultSelection.revision
+                Table(model.results, selection: Binding<TrackerResult.ID?>(
+                    get: { model.resultSelection.id },
+                    set: { model.selectResult($0, revision: revision) }
+                ), sortOrder: $model.sortOrder) {
                     TableColumn(L10n.text("Название"), sortUsing: TrackerResultComparator(column: .title)) { row in
                         Text(row.title).fontWeight(.medium).lineLimit(1).help(row.title)
                     }.width(min: 200, ideal: 330)
@@ -132,17 +140,12 @@ struct TrackerSearchView: View {
                     TableColumn(L10n.text("Дата размещения"), sortUsing: TrackerResultComparator(column: .date)) { row in
                         Text(row.date.map { $0.formatted(date: .numeric, time: .omitted) } ?? "—").monospacedDigit()
                     }.width(min: 90, ideal: 120)
-                    TableColumn(L10n.text("Действия")) { row in
-                        HStack(spacing: 6) {
-                            Button { model.describe(row) } label: {
-                                Label(L10n.text("Описание"), systemImage: "info.circle").labelStyle(.iconOnly)
-                            }.help(L10n.text("Описание"))
-                            Button { model.requestTorrent(row) } label: {
-                                Label(L10n.text("Добавить .torrent"), systemImage: "plus.circle").labelStyle(.iconOnly)
-                            }.help(L10n.text("Добавить .torrent")).disabled(row.downloadURL == nil)
-                        }.buttonStyle(.borderless).disabled(model.busy || model.downloading || model.clearingSession)
-                    }.width(min: 62, ideal: 80)
                 }
+                // Recreate only when the page/filter identity changes, not when
+                // headers reorder the same rows. Ignore late selection callbacks.
+                .id(revision)
+                .disabled(model.busy || model.downloading || model.clearingSession)
+                .accessibilityHint(L10n.text("Выберите строку, чтобы открыть описание внизу"))
             }
         }
     }
@@ -165,8 +168,22 @@ struct TrackerSearchView: View {
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if let browser = model.webView {
-                EmbeddedTrackerPage(webView: browser).id(ObjectIdentifier(browser))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                let openingTopic = model.busy && model.resultSelection.id != nil
+                ZStack {
+                    // Keep the authenticated WKWebView itself mounted. Hide and
+                    // disable its previous contents while the selected topic loads.
+                    EmbeddedTrackerPage(webView: browser).id(ObjectIdentifier(browser))
+                        .opacity(openingTopic ? 0 : 1)
+                        .allowsHitTesting(!openingTopic)
+                        .accessibilityHidden(openingTopic)
+                    if openingTopic {
+                        VStack(spacing: 10) {
+                            ProgressView()
+                            Text(L10n.text("Открываем описание…")).foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color(nsColor: .windowBackgroundColor))
+                    }
+                }.clipShape(RoundedRectangle(cornerRadius: 8))
             } else {
                 ContentUnavailableView {
                     Label(L10n.text("Изолированный сеанс"), systemImage: "network")

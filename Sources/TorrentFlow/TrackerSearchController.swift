@@ -6,13 +6,18 @@ import WebKit
 /// store. Neither libtorrent nor Safari's cookies, system DNS, proxy or VPN preferences are touched.
 @MainActor final class TrackerSearchController: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     @Published private(set) var webView: WKWebView?
-    @Published private(set) var page: TrackerPage?
+    @Published private(set) var page: TrackerPage? {
+        didSet { resultSelection.refresh() }
+    }
+    @Published private(set) var resultSelection = TrackerResultSelection()
     @Published private(set) var busy = false
     @Published private(set) var downloading = false
     @Published private(set) var notices: String?
     @Published private(set) var pendingMagnet: URL?
     @Published var query = ""
-    @Published var filter = TrackerFilters()
+    @Published var filter = TrackerFilters() {
+        didSet { resultSelection.refresh(keeping: results) }
+    }
     @Published private(set) var route = TrackerSessionPreferences.savedRoute()
     @Published private(set) var rememberSession = TrackerSessionPreferences.remembers()
     @Published private(set) var clearingSession = false
@@ -28,6 +33,9 @@ import WebKit
     private var downloadFile: URL?
     private var pendingRequest: URL?
     private var navigation: WKNavigation?
+    // Keep a small set of abandoned WebKit navigation objects alive so a late
+    // didStart/didFinish after cancellation cannot become the active request.
+    private var retiredNavigations: [WKNavigation] = []
     private let store: AppStore
     private var activeParser = false
     private var preparing = false
@@ -133,20 +141,19 @@ import WebKit
         page = nil
         prepare(url)
     }
-    func describe(_ row: TrackerResult) {
-        guard !downloading, let row = row.sanitized() else { return }
+    /// The table's own single-selection binding handles mouse and keyboard.
+    /// Only a current visible row may navigate; sorting is not a new selection.
+    func selectResult(_ id: TrackerResult.ID?, revision: UUID) {
+        var next = resultSelection
+        let topic = next.select(id, revision: revision, visible: results,
+                                blocked: busy || downloading || clearingSession || pendingMagnet != nil || webView == nil)
+        if next != resultSelection { resultSelection = next }
+        guard let topic else { return }
         requestedFile = nil
-        prepare(row.topicURL)
+        prepare(topic)
     }
-    func requestTorrent(_ row: TrackerResult) {
-        guard !busy, !downloading, !clearingSession,
-              let url = row.sanitized()?.downloadURL, let view = webView else {
-            notices = L10n.text("Не удалось начать запрос метаданных. Повторите поиск.")
-            return
-        }
-        requestTorrent(url, in: view)
-    }
-    /// Both entry points use a download in the already authenticated WebView.
+    /// Only an explicit forum download link starts metadata retrieval in the
+    /// already authenticated WebView; selecting a native result opens its topic.
     /// No main-frame navigation is converted, so a navigation cancellation cannot
     /// consume the pending import. WebKit owns the cookies, TLS and proxy route.
     private func requestTorrent(_ url: URL, in view: WKWebView) {
@@ -192,19 +199,30 @@ import WebKit
         guard !downloading else { return }
         generation = UUID()
         pendingRequest = nil; preparing = false
-        webView?.stopLoading(); navigation = nil
+        retireNavigation(); webView?.stopLoading()
         timeoutTask?.cancel(); parserTask?.cancel()
         busy = false; activeParser = false; requestedFile = nil
+        resultSelection.refresh()
         notices = L10n.text("Запрос отменён.")
     }
     func back() {
         guard !busy, !downloading, let view = webView, view.canGoBack else { return }
         requestedFile = nil
+        resultSelection.refresh()
         navigation = view.goBack()
         startTimeout()
     }
 
+    private func retireNavigation() {
+        if let navigation {
+            retiredNavigations.append(navigation)
+            if retiredNavigations.count > 16 { retiredNavigations.removeFirst() }
+        }
+        navigation = nil
+    }
+
     private func load(_ url: URL, in view: WKWebView) {
+        retireNavigation()
         view.stopLoading(); parserTask?.cancel()
         notices = nil; activeParser = false
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
@@ -219,8 +237,9 @@ import WebKit
         timeoutTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(30)) } catch { return }
             guard let self, generation == token, busy, !downloading else { return }
-            webView?.stopLoading(); navigation = nil; parserTask?.cancel()
+            retireNavigation(); webView?.stopLoading(); parserTask?.cancel()
             busy = false; activeParser = false; requestedFile = nil
+            resultSelection.refresh()
             notices = L10n.text("RuTracker не ответил вовремя. Проверьте выбранный маршрут.")
         }
     }
@@ -231,10 +250,12 @@ import WebKit
         if TrackerSearchPolicy.isNavigationCancellation(ns) {
             timeoutTask?.cancel(); parserTask?.cancel(); navigation = nil
             busy = false; activeParser = false
+            resultSelection.refresh()
             return
         }
         timeoutTask?.cancel(); parserTask?.cancel(); navigation = nil
         busy = false; activeParser = false
+        resultSelection.refresh()
         notices = networkNotice(ns)
     }
 
@@ -279,7 +300,7 @@ import WebKit
             decisionHandler(.cancel); return
         }
         if TrackerSearchPolicy.allowsTorrent(url) {
-            // Intercept the forum link as well as native +. No arbitrary request,
+            // Intercept an explicit forum link only. No arbitrary request,
             // frame, POST or external redirect is permitted to start an import.
             decisionHandler(.cancel)
             if action.navigationType == .linkActivated, fromForum, method == "GET" {
@@ -288,6 +309,10 @@ import WebKit
                 notices = L10n.text("Сначала выберите конкретный торрент.")
             }
             return
+        }
+        if let selected = resultSelection.id, action.navigationType == .linkActivated || action.navigationType == .backForward,
+           TrackerSearchPolicy.topicID(url, path: "/forum/viewtopic.php") != TrackerSearchPolicy.topicID(selected, path: "/forum/viewtopic.php") {
+            resultSelection.refresh()
         }
         if action.targetFrame == nil {
             decisionHandler(.cancel)
@@ -306,24 +331,34 @@ import WebKit
         guard response.canShowMIMEType else {
             decisionHandler(.cancel); requestedFile = nil
             notices = L10n.text("Получен неподдерживаемый тип файла; ничего не добавлено.")
+            resultSelection.refresh()
             busy = false
             return
         }
         // A login/verification HTML response remains visible; no automatic authentication.
         decisionHandler(.allow)
         if let http = response.response as? HTTPURLResponse, http.statusCode >= 400 {
+            resultSelection.refresh()
             notices = L10n.format("Ответ сервера: %lld", Int64(http.statusCode))
         }
     }
     func webView(_ view: WKWebView, didStartProvisionalNavigation n: WKNavigation!) {
-        guard view === webView, !downloading else { return }
+        guard view === webView, !downloading, let n,
+              !retiredNavigations.contains(where: { $0 === n }) else { return }
+        if let current = navigation, current !== n { retireNavigation() }
         navigation = n
         startTimeout()
     }
     func webView(_ view: WKWebView, didFinish n: WKNavigation!) {
-        guard view === webView, !downloading, navigation == nil || navigation === n else { return }
+        guard view === webView, !downloading, let n, navigation === n else { return }
         timeoutTask?.cancel(); navigation = nil; busy = false
         guard let url = view.url, TrackerSearchPolicy.allowsForumNavigation(url) else { return }
+        if let selected = resultSelection.id,
+           TrackerSearchPolicy.topicID(url, path: "/forum/viewtopic.php") != TrackerSearchPolicy.topicID(selected, path: "/forum/viewtopic.php") {
+            // Authentication or another redirect may leave the chosen topic.
+            // Let the user select it again instead of highlighting stale details.
+            resultSelection.refresh()
+        }
         guard url.path == "/forum/tracker.php" || url.path == "/forum/login.php" else { return }
         guard let parser = Bundle.main.url(forResource: "TrackerSearch", withExtension: "js"),
               let source = try? String(contentsOf: parser, encoding: .utf8) else {
@@ -366,10 +401,10 @@ import WebKit
         }
     }
     func webView(_ view: WKWebView, didFail n: WKNavigation!, withError error: Error) {
-        if view === webView, navigation == nil || navigation === n { failure(error) }
+        if view === webView, let n, navigation === n { failure(error) }
     }
     func webView(_ view: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError error: Error) {
-        if view === webView, navigation == nil || navigation === n { failure(error) }
+        if view === webView, let n, navigation === n { failure(error) }
     }
     func webViewWebContentProcessDidTerminate(_ view: WKWebView) {
         if view === webView { if downloading { cancelDownload() } else { cancelNavigation() }; notices = L10n.text("Страница RuTracker завершилась; повторите поиск.") }
@@ -482,7 +517,7 @@ import WebKit
     func dismissMagnet() { pendingMagnet = nil }
     func close() {
         generation = UUID(); timeoutTask?.cancel(); parserTask?.cancel()
-        navigation = nil; pendingRequest = nil; pendingMagnet = nil; preparing = false; activeParser = false
+        navigation = nil; retiredNavigations.removeAll(); pendingRequest = nil; pendingMagnet = nil; preparing = false; activeParser = false
         webView?.stopLoading()
         webView?.navigationDelegate = nil; webView?.uiDelegate = nil
         webView = nil; page = nil; busy = false; notices = nil
