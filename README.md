@@ -82,3 +82,9 @@ Resume-данные: `~/Library/Application Support/TorrentFlow/Resume`. Сох�
 Не входят RSS, создание торрентов, поиск, веб-интерфейс, плагины, встроенный VPN и автообновление. Разные роутеры, VPN, публичные swarm под большой нагрузкой и все варианты файловых систем отдельно не тестировались. Страна по IP может отличаться от физического местоположения пира. Поддерживается Apple silicon; Intel-сборка не предоставляется.
 
 Визуальные ориентиры — MKVStudio и MacKey. Иконка создана ImageGen. Приложение разработано с помощью OpenAI Codex. Лицензии и атрибуция libtorrent, Boost, OpenSSL и базы стран: [Documentation/Licenses](Documentation/Licenses).
+
+## Лицензия / License
+
+Собственный исходный код TorrentFlow, включая код опубликованной версии v0.2.10, распространяется по [лицензии MIT](LICENSE), © 2026 zel0th. Сторонние компоненты, данные и материалы сохраняют свои первоначальные лицензии и уведомления.
+
+TorrentFlow's original source code, including the source of release v0.2.10, is licensed under the [MIT License](LICENSE), copyright 2026 zel0th. Third-party components, data and materials retain their respective licenses and notices. See [third-party license notices](Documentation/Licenses).
