@@ -1,4 +1,20 @@
-# TorrentFlow 0.2.3
+# TorrentFlow
+
+**Текущая проверенная предварительная версия / Current verified preview: 0.2.10** · Apple Silicon · macOS 27+
+
+[Скачать / Download release v0.2.10](https://github.com/zel0th/TorrentFlow/releases/tag/v0.2.10) · [Исходники этой сборки / Exact release source](https://github.com/zel0th/TorrentFlow/tree/8530f8bf237654ba802e8bb526ddfa3a49b10031)
+
+Нативный BitTorrent-клиент с очередью и управлением приоритетами, лимитами и расписанием, диагностикой маршрута и трекеров, поиском RuTracker для разрешённых раздач, изменяемым окном настроек и просмотром темы по нажатию на строку.
+
+Native BitTorrent client with queue priorities, limits and schedules, tracker/route diagnostics, RuTracker search for authorized content, resizable settings and topic preview on row selection.
+
+Фактические VPN и RuTracker в рабочей сети пользователя не проверены. / Live VPN and RuTracker behavior on the user's network is not verified.
+
+Распакуйте архив (или откройте DMG, если он предусмотрен выпуском) и перенесите `TorrentFlow.app` в «Программы». Сборка подписана ad hoc, без нотариализации Apple. / Unpack the archive (or open the DMG if supplied) and move the application to Applications. Ad-hoc signed, not Apple-notarized.
+
+## Документация предыдущей версии / Previous-version documentation
+
+Ниже сохранена документация предыдущего состояния основной ветки. Номера версий и ссылки в ней относятся к прежним выпускам. / The documentation below preserves the earlier main-branch state; its version numbers and links refer to earlier releases.
 
 [English website](https://zel0th.github.io/TorrentFlow/) · [Выпуск 0.2.3](https://github.com/zel0th/TorrentFlow/releases/tag/v0.2.3) · [Скачать ZIP для Apple silicon](https://github.com/zel0th/TorrentFlow/releases/download/v0.2.3/TorrentFlow-0.2.3-macOS-arm64.zip)
 
