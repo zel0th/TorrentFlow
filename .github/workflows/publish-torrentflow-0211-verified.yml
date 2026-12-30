@@ -1,0 +1,106 @@
+name: Publish already verified TorrentFlow 0.2.11
+on:
+  push:
+    branches: [codex/publish-0.2.11]
+    paths: ['.github/workflows/publish-torrentflow-0211-verified.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: torrentflow-publish-0211
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'zel0th/TorrentFlow' && github.ref == 'refs/heads/codex/publish-0.2.11'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: zel0th/TorrentFlow
+    steps:
+      - name: Verify the exact native test run and archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=7c0771f47ce12c599f90a8bcdc5dbaf7c9b6f6ae
+          gh api repos/zel0th/TorrentFlow/actions/runs/52743188413 > run.json
+          jq -e --arg sha "$sha" '.head_sha == $sha and .status == "completed" and .conclusion == "success" and .run_attempt == 3' run.json >/dev/null
+          gh api repos/zel0th/TorrentFlow/actions/runs/52743188413/attempts/3/jobs > jobs.json
+          jq -e 'any(.jobs[]; .id == 163481041248 and .name == "macos" and .conclusion == "success" and any(.steps[]; .name == "Compare actual list projection source against 0.2.10" and .conclusion == "success") and any(.steps[]; .name == "Verify the signed app archive" and .conclusion == "success"))' jobs.json >/dev/null
+          gh api repos/zel0th/TorrentFlow/actions/artifacts/18268230736 > meta.json
+          jq -e --arg sha "$sha" '.workflow_run.id == 52743188413 and .workflow_run.head_sha == $sha and .expired == false and .size_in_bytes == 11833437 and .digest == "sha256:3e164cff7db85a4c34839cfe6eaca20c3090a3b5b4317dae1afbcf1e960a0ade"' meta.json >/dev/null
+          gh api repos/zel0th/TorrentFlow/actions/artifacts/18268230736/zip > preview.zip
+          echo '3e164cff7db85a4c34839cfe6eaca20c3090a3b5b4317dae1afbcf1e960a0ade  preview.zip' | sha256sum -c
+          unzip -tq preview.zip
+          python3 - <<'PY'
+          import json, pathlib, plistlib, zipfile
+          dst=pathlib.Path("release")
+          dst.mkdir()
+          files={
+            "TorrentFlow-0.2.11-macOS-arm64.zip":"TorrentFlow-0.2.11-macOS-arm64.zip",
+            "SHA256SUMS.txt":"SHA256SUMS.txt",
+            "transfer-projection-performance.json":"transfer-projection-performance.json",
+            "ui-screenshots/files-ru-dark.png":"files-ru-dark.png",
+            "ui-screenshots/settings-interface-ru-default.png":"settings-interface-ru-default.png",
+          }
+          with zipfile.ZipFile("preview.zip") as z:
+              for src, name in files.items():
+                  (dst/name).write_bytes(z.read(src))
+          with zipfile.ZipFile(dst/"TorrentFlow-0.2.11-macOS-arm64.zip") as z:
+              root="TorrentFlow.app/Contents/"
+              p=plistlib.loads(z.read(root+"Info.plist"))
+              assert p["CFBundleShortVersionString"]=="0.2.11" and str(p["CFBundleVersion"])=="15"
+              assert root+"_CodeSignature/CodeResources" in z.namelist()
+              assert root+"MacOS/TorrentFlow" in z.namelist()
+          report=json.loads((dst/"transfer-projection-performance.json").read_text())
+          assert report["baseline"]=="8530f8bf237654ba802e8bb526ddfa3a49b10031"
+          assert report["candidate"]=="7c0771f47ce12c599f90a8bcdc5dbaf7c9b6f6ae"
+          assert report["arch"]=="arm64" and report["pairs"]==5
+          assert {(s["count"],s["requested_system_locale"]) for s in report["scenarios"]}=={(300,"en_US"),(1000,"en_US"),(1000,"ru_RU")}
+          for s in report["scenarios"]:
+              assert len(s["trials"])==5
+              for trial in s["trials"]:
+                  assert trial["before"]["projection_sha256"]==trial["after"]["projection_sha256"]
+                  assert trial["before"]["reads"]==trial["after"]["reads"]==192
+                  assert trial["before"]["effective_system_locale"]==trial["after"]["effective_system_locale"]==s["requested_system_locale"]
+          PY
+          cd release
+          test "$(wc -l < SHA256SUMS.txt)" = 1
+          grep -Fx '8c9a66f68615b730451de2d37bf5dc3c8cf9745232ce5b7cd9577fd5e53a7b6f  TorrentFlow-0.2.11-macOS-arm64.zip' SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          unzip -tq TorrentFlow-0.2.11-macOS-arm64.zip
+          echo '613a55c778779e0d173432b5f20279bcbc9ec15da76bf9112ba365ffce464452  transfer-projection-performance.json' | sha256sum -c
+          echo '834a6462db94147f22e2afd304e1c170a5ad4349544c58dbc88b74a183c34845  files-ru-dark.png' | sha256sum -c
+          echo 'b06595810b537ee1e60ee85ed9fd90bc11fd38591f56d2cc656bbc10c85627e2  settings-interface-ru-default.png' | sha256sum -c
+      - name: Create and validate draft before publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v0.2.11
+          sha=7c0771f47ce12c599f90a8bcdc5dbaf7c9b6f6ae
+          if gh release view "$tag" >/dev/null 2>&1 || gh api repos/zel0th/TorrentFlow/git/ref/tags/"$tag" >/dev/null 2>&1; then
+            echo "Release or tag already exists; refusing to replace it." >&2
+            exit 1
+          fi
+          cat > notes.md <<'NOTES'
+          ## Русский
+          - Оптимизированы фильтрация, сортировка и ранжирование списка загрузок: повторные чтения одного снимка используют результат текущего поколения, включая пустой список. При изменении загрузок или параметров фильтрации/сортировки кеш сбрасывается.
+          - Нативный синтетический A/B тест: на 300 загрузках 0,898 → 0,133 с (6,7×); на 1 000 загрузках 3,441 → 0,431 с (8,0×) в английской локали и 3,566 → 0,434 с (8,2×) в русской. CPU для 1 000 загрузок ниже примерно на 87–88%; память практически неизменна. Порядок, ранги и выбор совпали в каждом снимке. Это замер обработки списка, не скорости скачивания или всего приложения.
+          ## English
+          - Reuse the current-generation filtered/sorted transfer list and ranks, including empty results, with invalidation on transfers, filter and sort changes.
+          - Native synthetic A/B test: 300 transfers 0.898 → 0.133 s (6.7×); 1,000 transfers 3.441 → 0.431 s (8.0×) en_US and 3.566 → 0.434 s (8.2×) ru_RU. CPU time for 1,000 transfers fell about 87–88%; memory nearly unchanged. Ordered rows, ranks and selection were identical. These measure list projection, not download throughput or whole-app runtime.
+          ## Verification / Проверка
+          [Native build and tests](https://github.com/zel0th/TorrentFlow/actions/runs/52743188413), attempt 3: localization, network profile, offline tracker search, preferences, native Russian/English synthetic views, exact performance comparison and file/engine/tracker/rename safety checks passed. Benchmark uses 5 alternating pairs per scenario and synthetic data; raw results attached. Mac app archive ad hoc signed, not Apple-notarized.
+          NOTES
+          gh release create "$tag" release/TorrentFlow-0.2.11-macOS-arm64.zip release/SHA256SUMS.txt release/transfer-projection-performance.json release/files-ru-dark.png release/settings-interface-ru-default.png --target "$sha" --title 'TorrentFlow 0.2.11 — Transfer list performance' --notes-file notes.md --draft --prerelease
+          rid=$(gh api repos/zel0th/TorrentFlow/releases --paginate | jq -s -er '[.[][] | select(.tag_name == "v0.2.11" and .draft == true)] | if length == 1 then .[0].id else error("Expected one matching draft") end')
+          gh api repos/zel0th/TorrentFlow/releases/"$rid"/assets > assets.json
+          jq -e 'length == 5 and all(.[]; .state == "uploaded")' assets.json >/dev/null
+          for f in release/*; do
+            name=$(basename "$f")
+            digest=$(sha256sum "$f" | cut -d' ' -f1)
+            size=$(stat -c %s "$f")
+            jq -e --arg n "$name" --arg digest "sha256:$digest" --argjson size "$size" 'any(.[]; .name == $n and .digest == $digest and .size == $size)' assets.json >/dev/null
+          done
+          gh release edit "$tag" --draft=false --prerelease
+          gh api repos/zel0th/TorrentFlow/releases/tags/"$tag" --jq '{tag_name, target_commitish, draft, prerelease, assets: [.assets[] | {name, size, digest}]}'
