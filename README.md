@@ -1,4 +1,6 @@
-# TorrentFlow 0.2.3
+# TorrentFlow 0.2.11 (native preview)
+
+Версия 0.2.11 сокращает повторную фильтрацию и сортировку списка задач, сохраняя результаты только для текущего поколения снимка. Правила очереди, проверка интерфейса/VPN, прокси и таймеры движка не меняются. Нативные измерения и выпуск ещё не подтверждены.
 
 [English website](https://zel0th.github.io/TorrentFlow/) · [Выпуск 0.2.3](https://github.com/zel0th/TorrentFlow/releases/tag/v0.2.3) · [Скачать ZIP для Apple silicon](https://github.com/zel0th/TorrentFlow/releases/download/v0.2.3/TorrentFlow-0.2.3-macOS-arm64.zip)
 
