@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 @MainActor final class AppStore: ObservableObject {
     static let shared = AppStore()
-    @Published var transfers: [Transfer] = []
+    @Published var transfers: [Transfer] = [] { didSet { downloadsMemo.invalidate(); visibleMemo.invalidate(); ranksMemo.invalidate() } }
     @Published var selectedID: String? {
         didSet { if oldValue != selectedID { peers = []; logs = []; Task { await refresh() } } }
     }
@@ -14,16 +14,16 @@ import UniformTypeIdentifiers
     @Published var inspectorTab = 0 {
         didSet { if oldValue != inspectorTab { Task { await refreshDetails() } } }
     }
-    @Published var filter: TransferFilter = .all { didSet { reconcileSelection() } }
-    @Published var categoryFilter: CategoryFilter = .all { didSet { reconcileSelection() } }
-    @Published var sortByQueue = false { didSet { reconcileSelection() } }
-    @Published var showQueuedOnly = false { didSet { reconcileSelection() } }
-    @Published private(set) var categories = TransferCategories()
+    @Published var filter: TransferFilter = .all { didSet { visibleMemo.invalidate(); reconcileSelection() } }
+    @Published var categoryFilter: CategoryFilter = .all { didSet { visibleMemo.invalidate(); reconcileSelection() } }
+    @Published var sortByQueue = false { didSet { visibleMemo.invalidate(); reconcileSelection() } }
+    @Published var showQueuedOnly = false { didSet { visibleMemo.invalidate(); reconcileSelection() } }
+    @Published private(set) var categories = TransferCategories() { didSet { visibleMemo.invalidate() } }
     @Published private(set) var scheduledQuiet = false
     @Published var editingCategoryID: String?
     @Published var categoryText = ""
     @Published var categoryError: String?
-    @Published var search = "" { didSet { reconcileSelection() } }
+    @Published var search = "" { didSet { visibleMemo.invalidate(); reconcileSelection() } }
     @Published var inspector = true {
         didSet { if inspector { Task { await refreshDetails() } } else { peers = [] } }
     }
@@ -39,7 +39,7 @@ import UniformTypeIdentifiers
     @Published private(set) var interfaceInventory: InterfaceInventory = .unknown
     @Published var preferences: Preferences {
         didSet {
-            if oldValue.language != preferences.language { L10n.configure(preferences.language) }
+            if oldValue.language != preferences.language { L10n.configure(preferences.language); visibleMemo.invalidate() }
             updateSleepPrevention()
             if let bytes = try? JSONEncoder().encode(preferences) { UserDefaults.standard.set(bytes, forKey: "preferences.v1") }
             scheduledQuiet = preferences.bandwidthSchedule.isActive()
@@ -73,6 +73,10 @@ import UniformTypeIdentifiers
     private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
     private var stopping = false
     private let sleepPrevention = SleepPreventionController()
+    // Single generation only; arrays share immutable nested transfer values.
+    private let downloadsMemo = SnapshotMemo<[Transfer]>()
+    private let visibleMemo = SnapshotMemo<[Transfer]>()
+    private let ranksMemo = SnapshotMemo<[String: Int]>()
     private init() {
         var restoredPreferences = Preferences()
         if let saved = UserDefaults.standard.data(forKey: "preferences.v1") {
@@ -115,10 +119,10 @@ import UniformTypeIdentifiers
         }
     }
     func refreshLocalization() {
-        if preferences.language == "system" { L10n.configure("system") }
+        if preferences.language == "system" { L10n.configure("system"); visibleMemo.invalidate() }
     }
-    var downloads: [Transfer] { transfers.filter { !$0.draft } }
-    var visible: [Transfer] {
+    var downloads: [Transfer] { downloadsMemo.value { transfers.filter { !$0.draft } } }
+    var visible: [Transfer] { visibleMemo.value {
         let filtered: [Transfer] = downloads.filter { transfer in
             guard !showQueuedOnly || transfer.managed else { return false }
             guard filter.matches(transfer) else { return false }
@@ -135,8 +139,8 @@ import UniformTypeIdentifiers
             if comparison == .orderedSame { return left.id < right.id }
             return comparison == .orderedAscending
         }
-    }
-    var queueRanks: [String: Int] {
+    } }
+    var queueRanks: [String: Int] { ranksMemo.value {
         var ordered: [(id: String, position: Int)] = []
         for transfer in downloads {
             if let position = transfer.queueOrder {
@@ -152,7 +156,7 @@ import UniformTypeIdentifiers
             entries.append((item.id, index + 1))
         }
         return Dictionary(uniqueKeysWithValues: entries)
-    }
+    } }
     var effectiveQuiet: Bool { preferences.alternate || scheduledQuiet }
     @discardableResult private func applyEngineConfiguration() async -> Bool {
         let active = preferences.bandwidthSchedule.isActive()
@@ -206,7 +210,8 @@ import UniformTypeIdentifiers
     var downloadRate: Int64 { downloads.reduce(0) { $0 + $1.downloadRate } }
     var uploadRate: Int64 { downloads.reduce(0) { $0 + $1.uploadRate } }
     private func reconcileSelection() {
-        let newID = TransferSelection.resolve(selectedID, visibleIDs: visible.map(\.id))
+        let rows = visible
+        let newID = selectedID.flatMap { current in rows.contains { $0.id == current } ? current : nil } ?? rows.first?.id
         if newID != selectedID { selectedID = newID }
     }
     private func updateSleepPrevention() {

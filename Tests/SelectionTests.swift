@@ -11,7 +11,24 @@ import Foundation
             precondition(TransferSelection.resolve(selected, visibleIDs: visible) == expected)
         }
         testDraftNames()
+        testMemo()
         print("PASS: \(cases.count) selection checks (restore, remove, filter, empty list)")
+    }
+
+    private static func testMemo() {
+        let memo = SnapshotMemo<[String]>()
+        var calls = 0
+        func projected(_ rows: [String]) -> [String] {
+            memo.value { calls += 1; return rows }
+        }
+        precondition(projected(["a", "b"]) == ["a", "b"])
+        precondition(projected(["unused"]) == ["a", "b"] && calls == 1)
+        memo.invalidate()
+        precondition(projected([]).isEmpty && calls == 2)
+        precondition(projected(["unused"]).isEmpty && calls == 2)
+        memo.invalidate()
+        precondition(projected(["new"]) == ["new"] && calls == 3)
+        print("PASS: single-generation list projection cache, including empty results")
     }
 
     private static func testDraftNames() {
