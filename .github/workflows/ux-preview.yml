@@ -1,0 +1,81 @@
+name: TorrentFlow 0.2.12 native adaptive filters preview
+on:
+  push:
+    branches: [codex/ux-0.2.12-20270102]
+permissions:
+  contents: read
+concurrency:
+  group: torrentflow-ux-preview-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  macos:
+    if: github.repository == 'zel0th/TorrentFlow' && github.ref == 'refs/heads/codex/ux-0.2.12-20270102'
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - name: Confirm GitHub-hosted Apple Silicon runner
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = macOS
+          test "$RUNNER_ARCH" = ARM64
+          test "$(uname -m)" = arm64
+          sw_vers
+          xcodebuild -version
+          swift --version
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          uname -m
+          sw_vers
+          xcodebuild -version
+      - name: Build TorrentFlow (arm64)
+        run: bash Scripts/build-app.sh
+      - name: Localizations and selection
+        run: |
+          bash Scripts/test-localization.sh
+          bash Scripts/test-selection.sh
+          bash Scripts/test-network-profile.sh
+          bash Scripts/test-tracker-search.sh
+          bash Scripts/test-power.sh
+          bash Scripts/test-workload.sh
+      - name: Render full fixture UI in both languages
+        run: |
+          set -euo pipefail
+          TORRENTFLOW_SETTINGS_ONLY=0 bash Scripts/test-ui-render.sh | tee build/ui-render.log
+          render_root="$(sed -n 's/^RENDER_ROOT //p' build/ui-render.log | tail -1)"
+          test -n "$render_root"
+          mkdir -p build/releases/ui-screenshots
+          find "$render_root" -maxdepth 1 -type f -name '*.png' -exec cp '{}' build/releases/ui-screenshots/ ';'
+          test -n "$(find build/releases/ui-screenshots -name 'filters-*compact.png' -print -quit)"
+          cp "$render_root/ui-render-report.json" build/releases/ui-render-report.json
+      - name: Compare actual list projection source against 0.2.10
+        run: |
+          set -euo pipefail
+          python3 Scripts/check-transfer-projection-performance.py --report build/releases/transfer-projection-performance.json | tee build/releases/transfer-projection-performance.txt
+      - name: Engine and magnet discovery
+        run: |
+          bash Scripts/test-engine.sh
+          bash Scripts/test-magnet-discovery.sh
+      - name: Rename and file safety
+        run: bash Scripts/test-rename.sh
+      - name: Verify the signed app archive
+        run: |
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/TorrentFlow.app/Contents/Info.plist)" = 0.2.12
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' build/TorrentFlow.app/Contents/Info.plist)" = 16
+          /usr/bin/unzip -tq build/releases/TorrentFlow-0.2.12-macOS-arm64.zip
+          codesign --verify --deep --strict build/TorrentFlow.app
+          cd build/releases
+          shasum -a 256 -c SHA256SUMS.txt
+      - name: Save tested app preview
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: TorrentFlow-0.2.12-preview-${{ github.sha }}
+          path: build/releases/
+          if-no-files-found: error
+          retention-days: 7

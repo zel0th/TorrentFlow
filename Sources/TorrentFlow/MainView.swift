@@ -189,17 +189,16 @@ struct MainView: View {
     }
 }
 
-private struct TransferFilterBar: View {
+struct TransferFilterBar: View {
     @Environment(\.locale) private var locale
     @ObservedObject var store: AppStore
     var body: some View {
         let _ = locale
         VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 6) {
+            FilterBarFlowLayout(horizontalSpacing: 6, verticalSpacing: 5) {
                 ForEach(TransferFilter.allCases) { item in filterButton(item) }
-                Spacer(minLength: 0)
             }
-            HStack(spacing: 16) {
+            FilterBarFlowLayout(horizontalSpacing: 16, verticalSpacing: 6) {
                 Picker(L10n.text("Категория"), selection: $store.categoryFilter) {
                     Text(L10n.text("Все категории")).tag(CategoryFilter.all)
                     Text(L10n.text("Без категории")).tag(CategoryFilter.unassigned)
@@ -208,7 +207,6 @@ private struct TransferFilterBar: View {
                 Toggle(L10n.text("Только очередь"), isOn: $store.showQueuedOnly).toggleStyle(.checkbox)
                 Toggle(L10n.text("По порядку очереди"), isOn: $store.sortByQueue).toggleStyle(.checkbox)
                 Text(L10n.format("В очереди: %lld · ожидают: %lld", Int64(store.downloads.filter(\.managed).count), Int64(store.downloads.filter(\.waitingInQueue).count))).foregroundStyle(.secondary).font(.caption)
-                Spacer()
             }.controlSize(.small)
         }
         .padding(.horizontal, 16)
@@ -216,6 +214,7 @@ private struct TransferFilterBar: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L10n.text("Фильтры загрузок"))
+        .accessibilityIdentifier("transfer.filters")
     }
     private func filterButton(_ item: TransferFilter) -> some View {
         let count = store.downloads.filter { item.matches($0) }.count
@@ -234,6 +233,7 @@ private struct TransferFilterBar: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
         .foregroundStyle(Color(nsColor: .labelColor))
         .background {
             if selected {
@@ -245,6 +245,57 @@ private struct TransferFilterBar: View {
     }
 
 }
+
+/// Keep each filter's natural hit target intact. At the normal window size
+/// this is a single row; long translated titles or larger fonts wrap instead
+/// of truncating the controls or expanding the entire window.
+struct FilterBarFlowLayout: Layout {
+    var horizontalSpacing: CGFloat
+    var verticalSpacing: CGFloat
+
+    struct Packing {
+        var frames: [CGRect]
+        var height: CGFloat
+    }
+    static func pack(sizes: [CGSize], width: CGFloat, horizontalSpacing: CGFloat, verticalSpacing: CGFloat) -> Packing {
+        var frames: [CGRect] = []
+        var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0
+        let width = max(0, width)
+        for size in sizes {
+            let itemWidth = min(size.width, width)
+            if x > 0 && x + itemWidth > width {
+                x = 0; y += rowHeight + verticalSpacing; rowHeight = 0
+            }
+            frames.append(CGRect(x: x, y: y, width: itemWidth, height: size.height))
+            x += itemWidth + horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        return Packing(frames: frames, height: y + rowHeight)
+    }
+
+    private func packing(width: CGFloat, subviews: Subviews) -> Packing {
+        let sizes = subviews.map { subview -> CGSize in
+            let ideal = subview.sizeThatFits(.unspecified)
+            return ideal.width > width ? subview.sizeThatFits(ProposedViewSize(width: width, height: nil)) : ideal
+        }
+        return Self.pack(sizes: sizes, width: width, horizontalSpacing: horizontalSpacing, verticalSpacing: verticalSpacing)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let naturalWidth = max(0, subviews.reduce(CGFloat.zero) { $0 + $1.sizeThatFits(.unspecified).width } + CGFloat(max(0, subviews.count - 1)) * horizontalSpacing)
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? naturalWidth
+        return CGSize(width: width, height: packing(width: width, subviews: subviews).height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let packed = packing(width: bounds.width, subviews: subviews)
+        for (index, frame) in packed.frames.enumerated() {
+            subviews[index].place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY), anchor: .topLeading,
+                                  proposal: ProposedViewSize(width: frame.width, height: frame.height))
+        }
+    }
+}
+
 struct TransferRow: View {
     @Environment(\.locale) private var locale
     let transfer: Transfer

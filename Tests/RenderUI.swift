@@ -55,11 +55,35 @@ import CryptoKit
         store.transfers = [task]; store.selectedID = task.id; store.inspectorTab = 1
         var results: [[String: Any]] = []
         let settingsOnly = ProcessInfo.processInfo.environment["TORRENTFLOW_SETTINGS_ONLY"] == "1"
+        // A wide row stays a row; a constrained row wraps without overlaps.
+        let itemSizes = Array(repeating: CGSize(width: 170, height: 37), count: 6)
+        let widePack = FilterBarFlowLayout.pack(sizes: itemSizes, width: 1060, horizontalSpacing: 6, verticalSpacing: 5)
+        let narrowPack = FilterBarFlowLayout.pack(sizes: itemSizes, width: 760, horizontalSpacing: 6, verticalSpacing: 5)
+        guard widePack.height == 37, narrowPack.height == 79,
+              narrowPack.frames.allSatisfy({ $0.maxX <= 760 }),
+              zip(narrowPack.frames, narrowPack.frames.dropFirst()).allSatisfy({ !$0.0.intersects($0.1) }) else {
+            throw Failure("Transfer filters must wrap without overlap")
+        }
         let defaultSettingsSize = NSSize(width: SettingsWindowLayout.defaultWidth, height: SettingsWindowLayout.defaultHeight)
         let minimumSettingsSize = NSSize(width: SettingsWindowLayout.minimumWidth, height: SettingsWindowLayout.minimumHeight)
         let expandedSettingsSize = NSSize(width: SettingsWindowLayout.defaultWidth + 160, height: SettingsWindowLayout.defaultHeight + 120)
         for language in ["ru", "en"] {
             store.preferences.language = language
+            if !settingsOnly {
+                let previousFont = store.preferences.filterFont
+                store.preferences.filterFont = 19
+                for dark in [false, true] {
+                    let filters = Surface(view: TransferFilterBar(store: store).environment(\.locale, L10n.locale),
+                                          size: NSSize(width: 1060, height: 180), dark: dark)
+                    try await filters.settle()
+                    results.append(try filters.save(name: "filters-\(language)-\(dark)-wide", directory: output, requireNoScroll: true))
+                    filters.resize(to: NSSize(width: 760, height: 180))
+                    try await filters.settle()
+                    results.append(try filters.save(name: "filters-\(language)-\(dark)-compact", directory: output, requireNoScroll: true))
+                    filters.close()
+                }
+                store.preferences.filterFont = previousFont
+            }
             for tab in 0..<4 {
                 let surface = Surface(view: SettingsView(store: store, initialTab: tab), size: defaultSettingsSize, dark: false)
                 try await surface.settle()
@@ -201,7 +225,7 @@ import CryptoKit
             inspect(host)
             if requireNoScroll && !verticalScrolls.isEmpty { throw Failure("\(name) unexpectedly needs vertical scrolling: \(verticalScrolls)") }
             if requireOverflow && verticalScrolls.isEmpty { throw Failure("\(name) lost the vertical overflow fallback at minimum size") }
-            if name.hasPrefix("settings-") && horizontalOverflow { throw Failure("\(name) has horizontally clipped content") }
+            if (name.hasPrefix("settings-") || name.hasPrefix("filters-")) && horizontalOverflow { throw Failure("\(name) has horizontally clipped content") }
             guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else {
                 throw Failure("Could not allocate bitmap")
             }
