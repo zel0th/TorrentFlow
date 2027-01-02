@@ -1,0 +1,159 @@
+name: Publish already verified TorrentFlow 0.2.12
+on:
+  push:
+    branches: [codex/publish-0.2.12]
+    paths: ['.github/workflows/publish-torrentflow-0212-verified.yml']
+permissions:
+  contents: read
+concurrency:
+  group: torrentflow-publish-0212
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'zel0th/TorrentFlow' && github.ref == 'refs/heads/codex/publish-0.2.12'
+    permissions:
+      actions: read
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: zel0th/TorrentFlow
+    steps:
+      - name: Verify the exact native test run and archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=db01e84c00f8e493f0c174b6b4513e4ad740e1cf
+          gh api repos/zel0th/TorrentFlow/actions/runs/53279313276 > run.json
+          jq -e --arg sha "$sha" '.head_sha == $sha and .status == "completed" and .conclusion == "success" and .head_branch == "codex/ux-0.2.12-20270102" and .event == "push"' run.json >/dev/null
+          attempt=$(jq -er '.run_attempt | select(type == "number" and . >= 1)' run.json)
+          gh api "repos/zel0th/TorrentFlow/actions/runs/53279313276/attempts/$attempt/jobs" > jobs.json
+          jq -e 'any(.jobs[]; .id == 164998113688 and .name == "macos" and .conclusion == "success" and any(.steps[]; .name == "Confirm GitHub-hosted Apple Silicon runner" and .conclusion == "success") and any(.steps[]; .name == "Build TorrentFlow (arm64)" and .conclusion == "success") and any(.steps[]; .name == "Localizations and selection" and .conclusion == "success") and any(.steps[]; .name == "Render full fixture UI in both languages" and .conclusion == "success") and any(.steps[]; .name == "Compare actual list projection source against 0.2.10" and .conclusion == "success") and any(.steps[]; .name == "Engine and magnet discovery" and .conclusion == "success") and any(.steps[]; .name == "Rename and file safety" and .conclusion == "success") and any(.steps[]; .name == "Verify the signed app archive" and .conclusion == "success") and any(.steps[]; .name == "Save tested app preview" and .conclusion == "success"))' jobs.json >/dev/null
+          gh api repos/zel0th/TorrentFlow/actions/artifacts/18459081275 > meta.json
+          jq -e --arg sha "$sha" '.id == 18459081275 and .name == ("TorrentFlow-0.2.12-preview-" + $sha) and .workflow_run.id == 53279313276 and .workflow_run.repository_id == 1431040820 and .workflow_run.head_repository_id == 1431040820 and .workflow_run.head_branch == "codex/ux-0.2.12-20270102" and .workflow_run.head_sha == $sha and .expired == false and .size_in_bytes == 12247666 and .digest == "sha256:ca7944e398fa4b8d24294f47104bb1163d55b359a01c7059948229bcf95dd7da"' meta.json >/dev/null
+          gh api repos/zel0th/TorrentFlow/actions/artifacts/18459081275/zip > preview.zip
+          echo 'ca7944e398fa4b8d24294f47104bb1163d55b359a01c7059948229bcf95dd7da  preview.zip' | sha256sum -c
+          test "$(stat -c %s preview.zip)" = 12247666
+          unzip -tq preview.zip
+          python3 - <<'PY'
+          import hashlib, json, pathlib, plistlib, struct, zipfile
+          dst=pathlib.Path("release")
+          dst.mkdir()
+          app="TorrentFlow-0.2.12-macOS-arm64.zip"
+          app_sha="1e32fa66b0c912831ad74030644f14fd74d30b7bc835dcfd84835284ee9cd623"
+          hashes={
+            app:app_sha,
+            "transfer-projection-performance.json":"ef25b6dc3542d7ce9f6b3fae533119d6c7c4bdc5cf690f566d76ab5c99a4080d",
+            "ui-render-report.json":"c28a52b3fc840893639fb5615086804b92f0c323fff973e81a0c35b3f04542ea",
+            "ui-screenshots/files-ru-dark.png":"834a6462db94147f22e2afd304e1c170a5ad4349544c58dbc88b74a183c34845",
+            "ui-screenshots/settings-interface-ru-default.png":"b06595810b537ee1e60ee85ed9fd90bc11fd38591f56d2cc656bbc10c85627e2",
+            "ui-screenshots/filters-en-false-compact.png":"7110b6a56cd9f8ceb49da114da9cc021128e06514bfdbb544a8c93b477d411d8",
+            "ui-screenshots/filters-en-false-wide.png":"9b6c67d5d1b91f0260b326127cf3fee77ebfb30654f633abfc6a4cf694f4cde1",
+            "ui-screenshots/filters-en-true-compact.png":"244f99227a28edc4f8fa8c405e91e85d162ff30a9d238b006899224095068841",
+            "ui-screenshots/filters-en-true-wide.png":"90d239f44a00d2e8f06c0214d2fa6e9344f3004584366b16621018d90cf28158",
+            "ui-screenshots/filters-ru-false-compact.png":"e401ebf7cce830afa82103b08fd5d71b07d75f6ba9eaabb47f75f5ff6d6e2c88",
+            "ui-screenshots/filters-ru-false-wide.png":"ee400ae2ca1500f76454f633bf5aa3db78f7f066c0652affa1eaf226f2888612",
+            "ui-screenshots/filters-ru-true-compact.png":"acc51c878c99e16c0b2ce5484884fac4fb3d14510d0a5031d49b766a1cfee260",
+            "ui-screenshots/filters-ru-true-wide.png":"635f84588f54f34b905139cced6bbe157fffef302a338a0f978434d6e6f5acc8",
+          }
+          with zipfile.ZipFile("preview.zip") as z:
+              render_bytes=z.read("ui-render-report.json")
+              assert hashlib.sha256(render_bytes).hexdigest()==hashes["ui-render-report.json"]
+              render=json.loads(render_bytes)
+              assert render["settings_only"] is False and render["desktop_captured"] is False and render["input_sent"] is False
+              assert render["same_mounted_view_resized"] is True and render["live_switch_changed_pixels"] is True
+              views=render["views"]
+              assert len(views)==len({v["name"] for v in views})==37
+              expected={app,"SHA256SUMS.txt","transfer-projection-performance.json","transfer-projection-performance.txt","ui-render-report.json"}
+              expected.update("ui-screenshots/"+v["name"]+".png" for v in views)
+              assert len(z.namelist())==42 and set(z.namelist())==expected
+              filter_names={f"filters-{language}-{dark}-{width}" for language in ("ru","en") for dark in ("false","true") for width in ("wide","compact")}
+              assert {v["name"] for v in views if v["name"].startswith("filters-")}==filter_names
+              for v in views:
+                  png=z.read("ui-screenshots/"+v["name"]+".png")
+                  assert hashlib.sha256(png).hexdigest()==v["png_sha256"]
+                  assert png[:8]==bytes.fromhex("89504e470d0a1a0a")
+                  assert struct.unpack(">II",png[16:24])==(2*v["width"],2*v["height"])
+                  if v["name"] in filter_names:
+                      width=760 if v["name"].endswith("-compact") else 1060
+                      height=126 if v["name"].startswith("filters-ru-") and width==760 else 84
+                      assert v["width"]==v["host_width"]==v["viewport_width"]==v["rendered_content_width"]==width
+                      assert v["height"]==v["host_height"]==v["viewport_height"]==180
+                      assert v["rendered_content_height"]==height and v["scrolling_required"]==[] and v["horizontal_overflow"] is False
+              manifest=z.read("SHA256SUMS.txt")
+              assert manifest==(app_sha+"  "+app+"\n").encode()
+              (dst/"SHA256SUMS.txt").write_bytes(manifest)
+              for src,digest in hashes.items():
+                  data=z.read(src)
+                  assert hashlib.sha256(data).hexdigest()==digest,src
+                  (dst/pathlib.Path(src).name).write_bytes(data)
+          assert len(list(dst.iterdir()))==14
+          assert (dst/app).stat().st_size==6601936
+          with zipfile.ZipFile(dst/app) as z:
+              root="TorrentFlow.app/Contents/"
+              p=plistlib.loads(z.read(root+"Info.plist"))
+              assert p["CFBundleShortVersionString"]=="0.2.12" and str(p["CFBundleVersion"])=="16"
+              assert p["CFBundleIdentifier"]=="com.zel0th.TorrentFlow" and p["LSMinimumSystemVersion"]=="27.0"
+              assert root+"_CodeSignature/CodeResources" in z.namelist()
+              assert z.read(root+"MacOS/TorrentFlow")[:8].hex()=="cffaedfe0c000001"
+              for license in ("libtorrent.txt","Boost.txt","OpenSSL.txt","GeoIP.txt","RuTracker-Extension-NOTICE.txt"):
+                  assert root+"Resources/Licenses/"+license in z.namelist()
+          report=json.loads((dst/"transfer-projection-performance.json").read_text())
+          assert report["baseline"]=="8530f8bf237654ba802e8bb526ddfa3a49b10031"
+          assert report["candidate"]=="db01e84c00f8e493f0c174b6b4513e4ad740e1cf"
+          assert report["arch"]=="arm64" and report["pairs"]==5
+          assert {(s["count"],s["requested_system_locale"]) for s in report["scenarios"]}=={(300,"en_US"),(1000,"en_US"),(1000,"ru_RU")}
+          for s in report["scenarios"]:
+              assert len(s["trials"])==5
+              for trial in s["trials"]:
+                  assert trial["before"]["projection_sha256"]==trial["after"]["projection_sha256"]
+                  assert trial["before"]["reads"]==trial["after"]["reads"]==192
+                  assert trial["before"]["effective_system_locale"]==trial["after"]["effective_system_locale"]==s["requested_system_locale"]
+          print("PASS 37 screenshot hashes and dimensions; eight filter geometries; exact package manifest/architecture/licensing and 15 paired projection trials")
+          PY
+          cd release
+          test "$(wc -l < SHA256SUMS.txt)" = 1
+          sha256sum -c SHA256SUMS.txt
+          unzip -tq TorrentFlow-0.2.12-macOS-arm64.zip
+      - name: Create and validate draft before publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v0.2.12
+          sha=db01e84c00f8e493f0c174b6b4513e4ad740e1cf
+          # Refuse to replace an existing release (including a draft) or tag.
+          gh api repos/zel0th/TorrentFlow/releases --paginate | jq -s -e --arg tag "$tag" 'all(.[][]; .tag_name != $tag)' >/dev/null
+          gh api "repos/zel0th/TorrentFlow/git/matching-refs/tags/$tag" | jq -e --arg ref "refs/tags/$tag" 'all(.[]; .ref != $ref)' >/dev/null
+          cat > notes.md <<'NOTES'
+          ## Русский
+          - Крупные фильтры списка загрузок переносятся при нехватке ширины. На широкой панели привычное расположение сохранено.
+          - Проверены восемь нативных снимков панели при 1060 и 760 пт, с крупным шрифтом 19 пт, русском и английском языках, в светлом и тёмном оформлении. На узкой русской панели кнопка «Ошибки» переходит на следующую строку; все названия и счётчики видны. Прокрутка не требуется.
+          - Правила очереди, движок и сетевые настройки не менялись. Все 96 проверок переименования прошли; порядок, ранги и выбор совпали в каждом парном синтетическом A/B тесте.
+
+          ## English
+          - Large download filters wrap when room is limited, preserving their familiar single-row placement on a wide view.
+          - Eight native filter-bar renders at 1060 and 760 pt with 19-pt controls were verified in Russian/English and light/dark modes. All controls and counts remain visible; no scrolling is required.
+          - Queue semantics, engine and network configuration are unchanged. All 96 rename checks and exact synthetic list-projection parity passed.
+
+          ## Verification / Проверка
+          [Native build and tests](https://github.com/zel0th/TorrentFlow/actions/runs/53279313276). Localization, network profile, offline tracker search, preferences, 37 synthetic UI renders, exact comparisons and engine/tracker/rename safety checks passed. The raw comparison, UI report and representative synthetic screenshots are attached. Bundled third-party license notices retained. ARM64 ZIP locally ad hoc signed, not Apple-notarized. Published from the verified artifact without rebuilding.
+          NOTES
+          gh release create "$tag" release/* --target "$sha" --title 'TorrentFlow 0.2.12 — Adaptive download filters' --notes-file notes.md --draft --prerelease
+          rid=$(gh api repos/zel0th/TorrentFlow/releases --paginate | jq -s -er '[.[][] | select(.tag_name == "v0.2.12" and .draft == true)] | if length == 1 then .[0].id else error("Expected one matching draft") end')
+          gh api "repos/zel0th/TorrentFlow/releases/$rid" | jq -e --arg tag "$tag" --arg sha "$sha" '.tag_name == $tag and .target_commitish == $sha and .draft == true and .prerelease == true' >/dev/null
+          gh api repos/zel0th/TorrentFlow/releases/"$rid"/assets > assets.json
+          jq -e 'length == 14 and all(.[]; .state == "uploaded")' assets.json >/dev/null
+          for f in release/*; do
+            name=$(basename "$f")
+            digest=$(sha256sum "$f" | cut -d' ' -f1)
+            size=$(stat -c %s "$f")
+            jq -e --arg n "$name" --arg digest "sha256:$digest" --argjson size "$size" 'any(.[]; .name == $n and .digest == $digest and .size == $size)' assets.json >/dev/null
+          done
+          gh release edit "$tag" --draft=false --prerelease
+          gh api "repos/zel0th/TorrentFlow/git/ref/tags/$tag" > tag.json
+          actual=$(jq -er '.object.sha' tag.json)
+          if [ "$(jq -er '.object.type' tag.json)" = tag ]; then actual=$(gh api "repos/zel0th/TorrentFlow/git/tags/$actual" --jq .object.sha); fi
+          test "$actual" = "$sha"
+          gh api "repos/zel0th/TorrentFlow/releases/tags/$tag" | jq -e --arg tag "$tag" --arg sha "$sha" '.tag_name == $tag and .target_commitish == $sha and .draft == false and .prerelease == true and (.assets | length == 14)' >/dev/null
+          gh api repos/zel0th/TorrentFlow/releases/tags/"$tag" --jq '{tag_name, target_commitish, draft, prerelease, assets: [.assets[] | {name, size, digest}]}'
