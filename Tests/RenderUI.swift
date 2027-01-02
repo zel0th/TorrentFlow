@@ -73,13 +73,18 @@ import CryptoKit
                 let previousFont = store.preferences.filterFont
                 store.preferences.filterFont = 19
                 for dark in [false, true] {
-                    let filters = Surface(view: TransferFilterBar(store: store).environment(\.locale, L10n.locale),
-                                          size: NSSize(width: 1060, height: 180), dark: dark)
+                    let measurement = FilterViewportMeasurement()
+                    let filters = Surface(view: TransferFilterBar(store: store).environment(\.locale, L10n.locale)
+                        .onGeometryChange(for: CGSize.self) { $0.size } action: { newSize in
+                            Task { @MainActor in measurement.size = newSize }
+                        }, size: NSSize(width: 1060, height: 180), dark: dark, fixedViewport: true)
                     try await filters.settle()
-                    results.append(try filters.save(name: "filters-\(language)-\(dark)-wide", directory: output, requireNoScroll: true))
+                    results.append(try filters.save(name: "filters-\(language)-\(dark)-wide", directory: output,
+                                                    requireNoScroll: true, requireIdealFit: false, measuredContent: measurement.size))
                     filters.resize(to: NSSize(width: 760, height: 180))
                     try await filters.settle()
-                    results.append(try filters.save(name: "filters-\(language)-\(dark)-compact", directory: output, requireNoScroll: true))
+                    results.append(try filters.save(name: "filters-\(language)-\(dark)-compact", directory: output,
+                                                    requireNoScroll: true, requireIdealFit: false, measuredContent: measurement.size))
                     filters.close()
                 }
                 store.preferences.filterFont = previousFont
@@ -175,11 +180,13 @@ import CryptoKit
         init(_ description: String) { self.description = description }
     }
 
+    @MainActor final class FilterViewportMeasurement { var size = CGSize.zero }
+
     @MainActor final class Surface {
         let host: NSHostingView<AnyView>
         let window: NSWindow
         private(set) var size: NSSize
-        init<V: View>(view: V, size: NSSize, dark: Bool) {
+        init<V: View>(view: V, size: NSSize, dark: Bool, fixedViewport: Bool = false) {
             self.size = size
             host = NSHostingView(rootView: AnyView(view.background(Color(nsColor: .windowBackgroundColor)).preferredColorScheme(dark ? .dark : .light).tint(FlowStyle.accent)))
             host.frame = NSRect(origin: .zero, size: size)
@@ -187,7 +194,19 @@ import CryptoKit
             window.isReleasedWhenClosed = false
             window.isExcludedFromWindowsMenu = true
             window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-            window.contentView = host
+            if fixedViewport {
+                // A top-level NSHostingView propagates SwiftUI's min/max sizes
+                // to NSWindow. A wrapping filter bar intentionally has a much
+                // taller minimum at zero width and a finite natural row width.
+                // Use a plain point-sized viewport for this render fixture,
+                // without disabling the hosting view's intrinsic measurement.
+                let viewport = NSView(frame: NSRect(origin: .zero, size: size))
+                window.contentView = viewport
+                viewport.addSubview(host)
+                host.autoresizingMask = [.width, .height]
+            } else {
+                window.contentView = host
+            }
             // Intentionally never ordered on-screen.
         }
         func resize(to size: NSSize) {
@@ -203,13 +222,31 @@ import CryptoKit
             host.displayIfNeeded()
         }
         func save(name: String, directory: URL, requireNoScroll: Bool,
-                  requireOverflow: Bool = false, requireIdealFit: Bool = true) throws -> [String: Any] {
+                  requireOverflow: Bool = false, requireIdealFit: Bool = true, measuredContent: CGSize? = nil) throws -> [String: Any] {
             let fitting = host.fittingSize
             guard !requireIdealFit || (fitting.width <= size.width + 1 && fitting.height <= size.height + 1) else {
                 throw Failure("\(name) fitting size \(fitting) exceeds requested \(size)")
             }
-            guard abs(host.bounds.width - size.width) <= 1, abs(host.bounds.height - size.height) <= 1 else {
-                throw Failure("\(name) mounted content did not resize to \(size)")
+            let actual = host.bounds.size
+            let viewport = window.contentView?.bounds.size ?? .zero
+            let visible = NSScreen.main?.visibleFrame
+            let detail = "requested=\(size) host=\(actual) viewport=\(viewport) fitting=\(fitting) screenVisible=\(String(describing: visible)) windowMin=\(window.contentMinSize) windowMax=\(window.contentMaxSize)"
+            if name.hasPrefix("filters-") { FileHandle.standardOutput.write(Data(("FILTER_GEOMETRY \(name) \(detail) rendered=\(String(describing: measuredContent))\n").utf8)) }
+            guard abs(actual.width - size.width) <= 1, abs(actual.height - size.height) <= 1,
+                  abs(viewport.width - size.width) <= 1, abs(viewport.height - size.height) <= 1 else {
+                throw Failure("\(name) mounted content did not resize: \(detail)")
+            }
+            if name.hasPrefix("filters-") {
+                // The natural (unbounded) fitting width can exceed a compact
+                // viewport precisely because the row is allowed to wrap.
+                // Require the real mounted bar at the proposed width, not its
+                // unconstrained ideal size. This detects a stale resize or
+                // a vertically overflowing bar without hiding either.
+                guard !requireIdealFit, let measuredContent,
+                      abs(measuredContent.width - size.width) <= 1,
+                      measuredContent.height > 0, measuredContent.height <= size.height + 1 else {
+                    throw Failure("\(name) real filter geometry outside viewport: \(detail) rendered=\(String(describing: measuredContent))")
+                }
             }
             var verticalScrolls: [[String: Any]] = []
             var horizontalOverflow = false
@@ -234,9 +271,13 @@ import CryptoKit
             guard let data = bitmap.representation(using: .png, properties: [:]) else { throw Failure("PNG encoding failed") }
             let destination = directory.appendingPathComponent(name + ".png")
             try data.write(to: destination)
-            return ["name": name, "png": destination.path, "width": size.width, "height": size.height,
+            var result: [String: Any] = ["name": name, "png": destination.path, "width": size.width, "height": size.height,
+                    "host_width": actual.width, "host_height": actual.height, "viewport_width": viewport.width, "viewport_height": viewport.height,
                     "fitting_width": fitting.width, "fitting_height": fitting.height,
                     "scrolling_required": verticalScrolls, "horizontal_overflow": horizontalOverflow, "png_sha256": SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()]
+            if let visible { result["screen_visible_width"] = visible.width; result["screen_visible_height"] = visible.height }
+            if let measuredContent { result["rendered_content_width"] = measuredContent.width; result["rendered_content_height"] = measuredContent.height }
+            return result
         }
         func close() { window.close() }
     }
